@@ -426,21 +426,27 @@ function broadcastWebhooks() {
 // ---------------------------------------------------------------------------
 const activeByJobKey = new Map();
 const runOutputs = new Map();
+const runOutputTotals = new Map(); // deliveryId -> monotonic total chars emitted
 const pendingQueue = [];
 let activeCount = 0;
 
 function appendRunOutput(deliveryId, chunk) {
   const prev = runOutputs.get(deliveryId) || "";
+  const totalChars = (runOutputTotals.get(deliveryId) || 0) + chunk.length;
   let next = prev + chunk;
   if (next.length > MAX_RUN_OUTPUT_CHARS) {
     next = next.slice(-MAX_RUN_OUTPUT_CHARS);
   }
   runOutputs.set(deliveryId, next);
+  runOutputTotals.set(deliveryId, totalChars);
   if (runOutputs.size > 40) {
     const firstKey = runOutputs.keys().next().value;
-    if (firstKey && firstKey !== deliveryId) runOutputs.delete(firstKey);
+    if (firstKey && firstKey !== deliveryId) {
+      runOutputs.delete(firstKey);
+      runOutputTotals.delete(firstKey);
+    }
   }
-  broadcast("run-output", { deliveryId, text: chunk });
+  broadcast("run-output", { deliveryId, text: chunk, offset: totalChars });
 }
 
 function buildCodexMcpOverrides(mcpEndpoint, jobMcpToken) {
@@ -1275,6 +1281,7 @@ function startCliSession(command, requestedCwd, cols = 120, rows = 34) {
     startedAt,
     finishedAt: null,
     rawOutput: banner,
+    rawTotalChars: banner.length,
     output: stripAnsiForWeb(banner),
     detectedUrls: [],
     child,
@@ -1287,8 +1294,9 @@ function startCliSession(command, requestedCwd, cols = 120, rows = 34) {
       if (rec.status === "running") {
         const msg = "\r\n\x1b[33m[Stopped: 10-minute idle timeout]\x1b[0m\r\n";
         rec.rawOutput += msg;
+        rec.rawTotalChars += msg.length;
         rec.output = stripAnsiForWeb(rec.rawOutput);
-        broadcast("cli-chunk", { id: rec.id, raw: msg, detectedUrls: rec.detectedUrls });
+        broadcast("cli-chunk", { id: rec.id, raw: msg, offset: rec.rawTotalChars, detectedUrls: rec.detectedUrls });
         stopCliSession(rec.id);
       }
     }, CLI_IDLE_TIMEOUT_MS);
@@ -1300,6 +1308,7 @@ function startCliSession(command, requestedCwd, cols = 120, rows = 34) {
     resetIdle();
     const chunkStr = raw.toString("utf8");
     rec.rawOutput += chunkStr;
+    rec.rawTotalChars += chunkStr.length;
     if (rec.rawOutput.length > MAX_CLI_OUTPUT_CHARS * 2) {
       rec.rawOutput = rec.rawOutput.slice(-(MAX_CLI_OUTPUT_CHARS * 2));
     }
@@ -1308,7 +1317,7 @@ function startCliSession(command, requestedCwd, cols = 120, rows = 34) {
       rec.output = rec.output.slice(-MAX_CLI_OUTPUT_CHARS);
     }
     rec.detectedUrls = extractDetectedUrls(rec.rawOutput);
-    broadcast("cli-chunk", { id: rec.id, raw: chunkStr, detectedUrls: rec.detectedUrls });
+    broadcast("cli-chunk", { id: rec.id, raw: chunkStr, offset: rec.rawTotalChars, detectedUrls: rec.detectedUrls });
   };
 
   child.stdout?.on("data", pushChunk);
@@ -1324,16 +1333,18 @@ function startCliSession(command, requestedCwd, cols = 120, rows = 34) {
     const color = rec.exitCode === 0 ? "32" : rec.stoppedByUser ? "33" : "31";
     const footer = `\r\n\x1b[${color}m[Exited code=${rec.exitCode}]\x1b[0m\r\n`;
     rec.rawOutput += footer;
+    rec.rawTotalChars += footer.length;
     rec.output = stripAnsiForWeb(rec.rawOutput);
     rec.detectedUrls = extractDetectedUrls(rec.rawOutput);
-    broadcast("cli-chunk", { id: rec.id, raw: footer, detectedUrls: rec.detectedUrls });
+    broadcast("cli-chunk", { id: rec.id, raw: footer, offset: rec.rawTotalChars, detectedUrls: rec.detectedUrls });
     broadcastCliSessions();
   };
 
   child.on("error", (err) => {
     const errChunk = `\r\n\x1b[31m[spawn error] ${err.message}\x1b[0m\r\n`;
     rec.rawOutput += errChunk;
-    broadcast("cli-chunk", { id: rec.id, raw: errChunk, detectedUrls: rec.detectedUrls });
+    rec.rawTotalChars += errChunk.length;
+    broadcast("cli-chunk", { id: rec.id, raw: errChunk, offset: rec.rawTotalChars, detectedUrls: rec.detectedUrls });
     finalize(1, null);
   });
   child.on("close", (code, signal) => finalize(code, signal));
@@ -1418,7 +1429,54 @@ function getFullState() {
     activeCount,
     queuedCount: pendingQueue.length,
     runs: getRunsSnapshot(),
+    cliSessions: listCliSessionsSummary(),
+    sandbox: {
+      mode: SANDBOX_DRIVER_CFG.mode,
+      image: SANDBOX_DRIVER_CFG.image,
+      dockerReady: Boolean(dockerEgressProxy),
+    },
   };
+}
+
+const STATIC_MIME_BY_EXT = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+};
+
+function tryServeStaticPublicFile(res, reqPathname, allowedRootName, cacheControl) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(reqPathname);
+  } catch {
+    return false;
+  }
+  const rel = decoded.replace(/^\/+/, "");
+  const rootDir = path.resolve(PUBLIC_DIR, allowedRootName);
+  const resolved = path.resolve(PUBLIC_DIR, rel);
+  if (resolved !== rootDir && !resolved.startsWith(rootDir + path.sep)) {
+    return false;
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  const contentType = STATIC_MIME_BY_EXT[ext];
+  if (!contentType) return false;
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile()) return false;
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(fs.readFileSync(resolved));
+  return true;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1491,26 +1549,18 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Vendored xterm.js static assets
+    // Static vendored, UI asset, and bundled font files (strict PUBLIC_DIR containment)
     if (req.method === "GET" && p.startsWith("/vendor/")) {
-      const name = path.basename(p);
-      const allowed = {
-        "xterm.js": "application/javascript; charset=utf-8",
-        "addon-fit.js": "application/javascript; charset=utf-8",
-        "xterm.css": "text/css; charset=utf-8",
-      };
-      if (allowed[name]) {
-        const filePath = path.join(PUBLIC_DIR, "vendor", name);
-        if (fs.existsSync(filePath)) {
-          res.writeHead(200, {
-            "Content-Type": allowed[name],
-            "Cache-Control": "public, max-age=86400",
-            "X-Content-Type-Options": "nosniff",
-          });
-          res.end(fs.readFileSync(filePath));
-          return;
-        }
-      }
+      if (tryServeStaticPublicFile(res, p, "vendor", "public, max-age=86400")) return;
+    }
+    if (req.method === "GET" && p.startsWith("/assets/")) {
+      if (tryServeStaticPublicFile(res, p, "assets", "public, max-age=3600")) return;
+    }
+    if (req.method === "GET" && p.startsWith("/fonts/")) {
+      if (tryServeStaticPublicFile(res, p, "fonts", "public, max-age=31536000, immutable")) return;
+    }
+    if (req.method === "GET" && (p === "/favicon.svg" || p === "/favicon.ico")) {
+      if (tryServeStaticPublicFile(res, "/assets/favicon.svg", "assets", "public, max-age=86400")) return;
     }
 
     // Main SPA HTML (renders Login screen until authenticated)
@@ -1675,6 +1725,7 @@ const server = http.createServer(async (req, res) => {
     if (runLogMatch && req.method === "GET") {
       const deliveryId = runLogMatch[1];
       let text = runOutputs.get(deliveryId);
+      let offset = runOutputTotals.get(deliveryId);
       if (text === undefined) {
         const row = db.prepare("SELECT log_file FROM job_runs WHERE delivery_id = ?").get(deliveryId);
         if (row?.log_file && fs.existsSync(row.log_file)) {
@@ -1682,8 +1733,9 @@ const server = http.createServer(async (req, res) => {
         } else {
           text = "";
         }
+        offset = text.length;
       }
-      sendJson(res, 200, { ok: true, deliveryId, text });
+      sendJson(res, 200, { ok: true, deliveryId, text, offset: offset ?? text.length });
       return;
     }
 
@@ -1761,6 +1813,7 @@ const server = http.createServer(async (req, res) => {
         session: summarizeCliSession(rec),
         output: rec.output,
         rawOutput: rec.rawOutput,
+        rawOffset: rec.rawTotalChars,
         detectedUrls: rec.detectedUrls || [],
       });
       return;
@@ -1796,6 +1849,7 @@ const server = http.createServer(async (req, res) => {
         session: summarizeCliSession(rec),
         output: rec.output,
         rawOutput: rec.rawOutput,
+        rawOffset: rec.rawTotalChars,
         detectedUrls: rec.detectedUrls || [],
       });
       return;
@@ -1922,6 +1976,62 @@ server.on("upgrade", (req, socket) => {
             }
           } else if (msg.type === "cli-resize" && typeof msg.id === "string") {
             resizeCliSession(msg.id, msg.cols, msg.rows);
+          } else if (msg.type === "sync") {
+            // Cursor/offset catchup on WS reconnect (zero-polling delta recovery)
+            if (typeof msg.runId === "string" && msg.runId) {
+              const deliveryId = msg.runId;
+              const clientOffset = Number.isFinite(Number(msg.runOffset)) ? Math.max(0, Number(msg.runOffset)) : 0;
+              let buf = runOutputs.get(deliveryId);
+              let total = runOutputTotals.get(deliveryId);
+              if (buf === undefined) {
+                const row = db.prepare("SELECT log_file FROM job_runs WHERE delivery_id = ?").get(deliveryId);
+                buf = row?.log_file && fs.existsSync(row.log_file)
+                  ? fs.readFileSync(row.log_file, "utf8").slice(-MAX_RUN_OUTPUT_CHARS)
+                  : "";
+                total = buf.length;
+              }
+              const bufStart = Math.max(0, (total ?? buf.length) - buf.length);
+              if (clientOffset < bufStart || clientOffset > (total ?? buf.length)) {
+                socket.write(encodeWsTextFrame(JSON.stringify({
+                  type: "run-output",
+                  payload: { deliveryId, text: buf, offset: total ?? buf.length, reset: true },
+                  ts: new Date().toISOString(),
+                })));
+              } else if (clientOffset < (total ?? buf.length)) {
+                const delta = buf.slice(clientOffset - bufStart);
+                if (delta) {
+                  socket.write(encodeWsTextFrame(JSON.stringify({
+                    type: "run-output",
+                    payload: { deliveryId, text: delta, offset: total ?? buf.length, reset: false },
+                    ts: new Date().toISOString(),
+                  })));
+                }
+              }
+            }
+            if (typeof msg.cliId === "string" && msg.cliId) {
+              const rec = cliSessions.get(msg.cliId);
+              if (rec) {
+                const clientOffset = Number.isFinite(Number(msg.cliOffset)) ? Math.max(0, Number(msg.cliOffset)) : 0;
+                const total = rec.rawTotalChars ?? rec.rawOutput.length;
+                const bufStart = Math.max(0, total - rec.rawOutput.length);
+                if (clientOffset < bufStart || clientOffset > total) {
+                  socket.write(encodeWsTextFrame(JSON.stringify({
+                    type: "cli-chunk",
+                    payload: { id: rec.id, raw: rec.rawOutput, offset: total, reset: true, detectedUrls: rec.detectedUrls || [] },
+                    ts: new Date().toISOString(),
+                  })));
+                } else if (clientOffset < total) {
+                  const delta = rec.rawOutput.slice(clientOffset - bufStart);
+                  if (delta) {
+                    socket.write(encodeWsTextFrame(JSON.stringify({
+                      type: "cli-chunk",
+                      payload: { id: rec.id, raw: delta, offset: total, reset: false, detectedUrls: rec.detectedUrls || [] },
+                      ts: new Date().toISOString(),
+                    })));
+                  }
+                }
+              }
+            }
           }
         } catch {}
       }

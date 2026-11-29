@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test tests/runner-sandbox.test.mjs",
+    "test": "node --test tests/*.test.mjs",
     "docker:build": "docker build -t gigbotic-runner:latest -f docker/Dockerfile.runner .",
     "set-password": "bash scripts/set-password.sh",
     "pm2:start": "pm2 start ecosystem.config.cjs --update-env && pm2 save",
