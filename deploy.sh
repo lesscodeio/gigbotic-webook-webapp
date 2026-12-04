@@ -135,7 +135,7 @@ parse_health_fields() {
     process.stdin.on("end", () => {
       try {
         const d = JSON.parse(raw);
-        const jobs = Array.isArray(d.activeJobIds) ? d.activeJobIds.join(",") : "";
+        const jobs = Array.isArray(d.activeJobIds) ? d.activeJobIds.map((id) => String(id).replace(/\|/g, "")).join(",") : "";
         process.stdout.write([
           d.ok ? "1" : "0",
           String(d.pid ?? ""),
@@ -145,9 +145,9 @@ parse_health_fields() {
           String(Number(d.webhooksConnected ?? 0)),
           String(Number(d.webhooksTotal ?? 0)),
           jobs,
-        ].join("\t"));
+        ].join("|") + "\n");
       } catch {
-        process.stdout.write("0\t\t0\t-1\t-1\t0\t0\t");
+        process.stdout.write("0||0|-1|-1|0|0|\n");
       }
     });
   '
@@ -170,7 +170,7 @@ trap resume_drain_on_abort EXIT INT TERM
 
 OLD_PID=""
 if INITIAL_HEALTH="$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null)"; then
-  IFS=$'\t' read -r H_OK OLD_PID _H_DRAIN H_ACTIVE H_QUEUED _H_CONN _H_TOT H_JOBS < <(printf '%s' "$INITIAL_HEALTH" | parse_health_fields)
+  IFS='|' read -r H_OK OLD_PID _H_DRAIN H_ACTIVE H_QUEUED _H_CONN _H_TOT H_JOBS < <(printf '%s' "$INITIAL_HEALTH" | parse_health_fields)
   if [[ "$H_OK" == "1" ]]; then
     echo "[deploy] Current relay PID=${OLD_PID:-unknown} (activeRuns=${H_ACTIVE}, queuedRuns=${H_QUEUED}). Entering drain mode..."
     DRAIN_TMP="$(mktemp)"
@@ -197,7 +197,7 @@ if INITIAL_HEALTH="$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null)"; then
       exit 1
     else
       DRAIN_ACTIVE=1
-      IFS=$'\t' read -r D_OK _D_PID D_DRAINING D_ACTIVE D_QUEUED _D_CONN _D_TOT D_JOBS < <(printf '%s' "$DRAIN_RESP" | parse_health_fields)
+      IFS='|' read -r D_OK _D_PID D_DRAINING D_ACTIVE D_QUEUED _D_CONN _D_TOT D_JOBS < <(printf '%s' "$DRAIN_RESP" | parse_health_fields)
       if [[ "$D_OK" != "1" || "$D_DRAINING" != "1" ]]; then
         echo "[deploy] ERROR: Failed to enter drain mode: $DRAIN_RESP" >&2
         exit 1
@@ -206,7 +206,7 @@ if INITIAL_HEALTH="$(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null)"; then
       START_TS="$(date +%s)"
       while true; do
         CURR_HEALTH="$(curl -fsS --max-time 5 "$HEALTH_URL")"
-        IFS=$'\t' read -r C_OK _C_PID _C_DRAIN C_ACTIVE C_QUEUED _C_CONN _C_TOT C_JOBS < <(printf '%s' "$CURR_HEALTH" | parse_health_fields)
+        IFS='|' read -r C_OK _C_PID _C_DRAIN C_ACTIVE C_QUEUED _C_CONN _C_TOT C_JOBS < <(printf '%s' "$CURR_HEALTH" | parse_health_fields)
         DOCKER_ACTIVE="$(count_job_containers)"
 
         if [[ "$C_OK" == "1" && "$C_ACTIVE" == "0" && "$C_QUEUED" == "0" && "$DOCKER_ACTIVE" == "0" ]]; then
@@ -249,7 +249,7 @@ NEW_CONN="0"
 NEW_TOT="0"
 for _ in $(seq 1 40); do
   if POST_HEALTH="$(curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null)"; then
-    IFS=$'\t' read -r P_OK NEW_PID P_DRAIN _P_ACT _P_Q NEW_CONN NEW_TOT _P_JOBS < <(printf '%s' "$POST_HEALTH" | parse_health_fields)
+    IFS='|' read -r P_OK NEW_PID P_DRAIN _P_ACT _P_Q NEW_CONN NEW_TOT _P_JOBS < <(printf '%s' "$POST_HEALTH" | parse_health_fields)
     if [[ "$P_OK" == "1" && "$P_DRAIN" == "0" ]]; then
       if [[ -z "$OLD_PID" || "$NEW_PID" != "$OLD_PID" ]]; then
         READY=1

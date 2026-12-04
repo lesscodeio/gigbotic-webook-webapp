@@ -85,6 +85,10 @@ describe("deploy.sh safe drain-then-restart script", () => {
     assert.match(script, /C_ACTIVE"\s*==\s*"0"\s*&&\s*"\$C_QUEUED"\s*==\s*"0"\s*&&\s*"\$DOCKER_ACTIVE"\s*==\s*"0"/);
     assert.match(script, /pm2\s+restart\s+"\$APP_NAME"\s+--update-env/);
     assert.doesNotMatch(script, /pm2\s+(restart|reload|delete)\s+all\b/);
+    // Ensure parse_health_fields emits newline-terminated non-whitespace delimiters so
+    // bash `read -r` under `set -e` never fails on EOF or collapses empty pid fields.
+    assert.match(script, /join\("\|"\)\s*\+\s*"\\n"/);
+    assert.match(script, /IFS='\|'\s+read\s+-r\s+H_OK\s+OLD_PID/);
   });
 });
 
