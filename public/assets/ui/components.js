@@ -51,12 +51,14 @@ export function resolveStatusTone(status) {
   return "muted";
 }
 
-export function renderStatusPill(status, customLabel = null, { showcase = false } = {}) {
+export function renderStatusPill(status, customLabel = null, { showcase = false, variant = "dot" } = {}) {
   const tone = resolveStatusTone(status);
   const label = customLabel ?? (status || "disconnected");
   const dotClass = tone === "muted" ? "status-dot" : `status-dot status-dot-${tone}`;
-  const pillClass = showcase ? "status-pill status-pill-showcase" : "status-pill";
-  return `<span class="${pillClass}"><span class="${dotClass}" aria-hidden="true"></span><span>${esc(label)}</span></span>`;
+  const pillClasses = ["status-pill", `status-pill-${tone}`];
+  if (showcase) pillClasses.push("status-pill-showcase");
+  else if (variant === "pill") pillClasses.push("status-pill-pill");
+  return `<span class="${pillClasses.join(" ")}"><span class="${dotClass}" aria-hidden="true"></span><span class="status-pill-label">${esc(label)}</span></span>`;
 }
 
 export function renderBadge(label, tone = "neutral") {
@@ -101,7 +103,7 @@ export function createNoticeBar({
       <div class="notice-copy">
         <div class="notice-title-row">
           <span class="notice-title">${esc(title)}</span>
-          ${status ? renderStatusPill(status, statusLabel) : ""}
+          ${status ? renderStatusPill(status, statusLabel, { variant: "pill" }) : ""}
         </div>
         ${description ? `<p class="notice-desc">${esc(description)}</p>` : ""}
       </div>
@@ -138,7 +140,6 @@ export function renderMetricStrip(container, metrics) {
       cell.dataset.metricKey = m.key;
       cell.innerHTML = `
         <div class="metric-label-row">
-          <span class="metric-dot" aria-hidden="true"></span>
           <span class="metric-label"></span>
         </div>
         <div class="metric-value tabular-nums"></div>
@@ -146,13 +147,10 @@ export function renderMetricStrip(container, metrics) {
       `;
       grid.appendChild(cell);
     }
-    const dot = cell.querySelector(".metric-dot");
     const label = cell.querySelector(".metric-label");
     const value = cell.querySelector(".metric-value");
     const detail = cell.querySelector(".metric-detail");
 
-    const dotCls = `metric-dot metric-dot-${m.dot || "lavender"}`;
-    if (dot.className !== dotCls) dot.className = dotCls;
     if (label.textContent !== m.label) label.textContent = m.label;
     const valStr = String(m.value ?? "—");
     if (value.textContent !== valStr) value.textContent = valStr;

@@ -334,28 +334,24 @@ function renderMetrics() {
       label: "Connected Relays",
       value: `${connectedAgents} / ${totalAgents}`,
       detail: totalAgents === 0 ? "No agents configured" : `${totalAgents - connectedAgents} offline or paused`,
-      dot: connectedAgents > 0 ? "success" : "lavender",
     },
     {
       key: "runs",
       label: "Active / Queued Runs",
       value: `${runningRuns} / ${queued}`,
       detail: `${state.runs.length} recent job ${state.runs.length === 1 ? "run" : "runs"} • max ${state.settings.maxConcurrency || 2} parallel`,
-      dot: runningRuns > 0 ? "sky" : "mint",
     },
     {
       key: "clis",
       label: "CLIs Ready",
       value: `${readyClis.length} / ${cliKeys.length}`,
       detail: readyClis.length ? readyClis.join(", ") : "None detected in ~/.local/bin",
-      dot: readyClis.length > 0 ? "mint" : "warning",
     },
     {
       key: "transport",
       label: "Realtime & Sandbox",
       value: transportLabel,
       detail: `Sandbox driver: ${sandboxMode}`,
-      dot: state.viaProxy ? "warning" : state.wsConnected ? "success" : "peach",
     },
   ]);
 }

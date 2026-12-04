@@ -55,8 +55,8 @@
 }
 
 .boot-metric-card {
-  height: 92px;
-  border-radius: var(--radius-panel);
+  height: 76px;
+  border-radius: var(--radius-control);
 }
 
 .boot-cards {
@@ -356,6 +356,11 @@
   display: flex;
   flex-direction: column;
   gap: 13px;
+  transition: border-color 0.16s ease;
+}
+
+.agent-card:hover {
+  border-color: rgb(var(--rgb-ink) / 0.24);
 }
 
 @media (min-width: 640px) {
@@ -449,7 +454,7 @@
   width: 24px;
   height: 24px;
   border: 0;
-  border-radius: var(--radius-pill);
+  border-radius: 8px;
   background: transparent;
   color: var(--text-muted);
   display: inline-flex;
@@ -554,7 +559,8 @@
 }
 
 .run-item[aria-current="true"] {
-  background-color: rgb(var(--rgb-chip) / 0.45);
+  background-color: rgb(var(--rgb-chip) / 0.28);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .run-row {

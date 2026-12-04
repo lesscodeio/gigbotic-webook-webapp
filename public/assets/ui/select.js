@@ -52,7 +52,7 @@ export function createSelect({
     if (sz === "sm") parts.push("gb-select-trigger-sm");
     if (vr === "pill") parts.push("gb-select-trigger-pill");
     else if (vr === "compact") parts.push("gb-select-trigger-compact");
-    else if (vr === "showcase") parts.push("gb-select-trigger-pill", "gb-select-trigger-showcase");
+    else if (vr === "showcase") parts.push("gb-select-trigger-showcase");
     return parts.join(" ");
   }
 

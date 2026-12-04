@@ -122,20 +122,31 @@ describe("gigbotic-webook-webapp UI parity with gigbotic.com", () => {
 
     const expectedLight = [
       ["--rgb-canvas", "246 245 242"], // #f6f5f2
+      ["--rgb-rail", "239 237 232"], // #efede8
       ["--rgb-surface", "255 255 255"], // #ffffff
+      ["--rgb-tab-active", "255 255 255"], // #ffffff
       ["--rgb-inset", "234 231 225"], // #eae7e1
-      ["--rgb-chip", "222 217 255"], // #ded9ff
+      ["--rgb-chip", "250 236 200"], // #faecc8
       ["--rgb-line", "227 225 219"], // #e3e1db
       ["--rgb-ink", "20 24 36"], // #141824
       ["--rgb-muted", "88 91 93"], // #585b5d
-      ["--rgb-accent", "91 77 247"], // #5b4df7
-      ["--rgb-accent-deep", "68 54 214"], // #4436d6
-      ["--rgb-success", "13 122 92"], // #0d7a5c
-      ["--rgb-warning", "161 84 10"], // #a1540a
-      ["--rgb-danger", "180 35 43"], // #b4232b
+      ["--rgb-accent", "154 88 8"], // #9a5808
+      ["--rgb-accent-deep", "124 68 5"], // #7c4405
+      ["--rgb-success", "22 120 85"], // #167855
+      ["--rgb-warning", "158 76 9"], // #9e4c09
+      ["--rgb-danger", "181 36 44"], // #b5242c
+      ["--rgb-identity-sky", "196 220 245"], // #c4dcf5
+      ["--rgb-identity-mint", "200 236 217"], // #c8ecd9
+      ["--rgb-identity-lavender", "223 212 245"], // #dfd4f5
+      ["--rgb-identity-peach", "252 230 184"], // #fce6b8
+      ["--rgb-identity-pink", "250 210 223"], // #fad2df
       ["--rgb-showcase", "20 24 36"], // #141824
+      ["--rgb-showcase-link", "252 211 119"], // #fcd377
       ["--rgb-backdrop", "20 24 36"],
-      ["--shadow-card", "0 8px 30px rgb(0 0 0 / 0.04)"],
+      ["--shadow-card", "0 1px 2px rgb(0 0 0 / 0.04)"],
+      ["--rail", "rgb(var(--rgb-rail))"],
+      ["--bg-rail", "rgb(var(--rgb-rail))"],
+      ["--tab-active", "rgb(var(--rgb-tab-active))"],
       ["--bg-showcase", "rgb(var(--rgb-showcase))"],
     ];
     for (const [token, val] of expectedLight) {
@@ -148,15 +159,28 @@ describe("gigbotic-webook-webapp UI parity with gigbotic.com", () => {
 
     const expectedDark = [
       ["--rgb-canvas", "19 21 28"], // #13151c
+      ["--rgb-rail", "23 26 35"], // #171a23
       ["--rgb-surface", "28 32 43"], // #1c202b
+      ["--rgb-tab-active", "40 45 59"], // #282d3b
+      ["--rgb-chip", "69 49 20"], // #453114
+      ["--rgb-ink", "228 231 239"], // #e4e7ef
       ["--rgb-showcase", "23 26 35"], // #171a23
+      ["--rgb-showcase-link", "252 211 119"], // #fcd377
       ["--rgb-backdrop", "0 0 0"],
-      ["--rgb-accent", "149 138 255"], // #958aff
-      ["--rgb-accent-deep", "174 165 255"], // #aea5ff
-      ["--rgb-success", "52 211 153"], // #34d399
-      ["--rgb-warning", "251 191 36"], // #fbbf24
+      ["--rgb-accent", "245 176 65"], // #f5b041
+      ["--rgb-accent-deep", "252 211 119"], // #fcd377
+      ["--rgb-success", "74 222 128"], // #4ade80
+      ["--rgb-warning", "251 146 60"], // #fb923c
       ["--rgb-danger", "248 113 113"], // #f87171
-      ["--shadow-card", "0 12px 34px rgb(0 0 0 / 0.45)"],
+      ["--rgb-identity-sky", "27 54 84"], // #1b3654
+      ["--rgb-identity-mint", "24 65 50"], // #184132
+      ["--rgb-identity-lavender", "53 41 87"], // #352957
+      ["--rgb-identity-peach", "76 56 23"], // #4c3817
+      ["--rgb-identity-pink", "80 35 54"], // #502336
+      ["--shadow-card", "0 2px 8px rgb(0 0 0 / 0.25)"],
+      ["--rail", "rgb(var(--rgb-rail))"],
+      ["--bg-rail", "rgb(var(--rgb-rail))"],
+      ["--tab-active", "rgb(var(--rgb-tab-active))"],
       ["--bg-showcase", "rgb(var(--rgb-showcase))"],
     ];
     for (const [label, block] of [
@@ -172,6 +196,8 @@ describe("gigbotic-webook-webapp UI parity with gigbotic.com", () => {
       }
     }
 
+    assert.doesNotMatch(tokensCss, /--shadow-tab-rail\s*:/, "Legacy --shadow-tab-rail must be removed");
+
     // Verify canonical radii & 1360px shell
     assert.match(lightBlock, /--radius-control:\s*12px\s*;/);
     assert.match(lightBlock, /--radius-card:\s*16px\s*;/);
@@ -179,6 +205,17 @@ describe("gigbotic-webook-webapp UI parity with gigbotic.com", () => {
     assert.match(lightBlock, /--radius-dialog:\s*20px\s*;/);
     assert.match(lightBlock, /--radius-pill:\s*9999px\s*;/);
     assert.match(appCss, /1360px/);
+  });
+
+  it("contains zero legacy purple hex codes anywhere in public/", () => {
+    const legacyPurpleRe = /#(?:5b4df7|4436d6|958aff|aea5ff|ded9ff|2b2454)\b/i;
+    const textExts = new Set([".html", ".css", ".js", ".mjs", ".svg", ".json"]);
+    for (const file of walkFiles(PUBLIC_DIR)) {
+      if (!textExts.has(path.extname(file).toLowerCase())) continue;
+      const rel = path.relative(REPO_ROOT, file);
+      const content = fs.readFileSync(file, "utf8");
+      assert.doesNotMatch(content, legacyPurpleRe, `${rel} must not contain legacy purple hex codes`);
+    }
   });
 
   it("bundles offline Poppins .woff2 font files on disk and declares @font-face rules", () => {
