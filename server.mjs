@@ -1554,7 +1554,7 @@ const server = http.createServer(async (req, res) => {
       if (tryServeStaticPublicFile(res, p, "vendor", "public, max-age=86400")) return;
     }
     if (req.method === "GET" && p.startsWith("/assets/")) {
-      if (tryServeStaticPublicFile(res, p, "assets", "public, max-age=3600")) return;
+      if (tryServeStaticPublicFile(res, p, "assets", "public, max-age=0, must-revalidate")) return;
     }
     if (req.method === "GET" && p.startsWith("/fonts/")) {
       if (tryServeStaticPublicFile(res, p, "fonts", "public, max-age=31536000, immutable")) return;
