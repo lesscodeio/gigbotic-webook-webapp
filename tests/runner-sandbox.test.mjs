@@ -20,6 +20,7 @@ import {
   buildCodexIsolatedConfigToml,
   buildDockerContainerName,
   buildDockerRunArgs,
+  buildDockerSpawnEnv,
   buildHardenedCliInvocation,
   buildRunnerSecurityTelemetry,
   buildSanitizedChildEnv,
@@ -27,6 +28,7 @@ import {
   normalizeExecutionPolicy,
   prefetchPinnedCoreFiles,
   prepareHardenedJobEnvironment,
+  scrubRunnerOutput,
 } from "../runner-sandbox.mjs";
 
 const sha256 = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
@@ -453,6 +455,70 @@ describe("Layer 3 — Core Files Pre-Fetch, SHA-256 Cache & Hardened Workspace",
       assert.ok(dockerArgs.includes("all"));
       assert.ok(dockerArgs.some((a) => a.endsWith(":/workspace/AGENTS.md:ro")));
       assert.ok(dockerArgs.some((a) => a.endsWith(":/workspace:ro")));
+
+      // Verify zero secret values appear in docker run CLI argv (passed via bare -e KEY + spawnEnv)
+      const joinedArgs = dockerArgs.join("\n");
+      assert.equal(joinedArgs.includes("bw_job_secret"), false, "GIGBOTIC_MCP_TOKEN value must never appear in docker argv");
+      assert.equal(joinedArgs.includes("http://job:tok@172.30.0.1:3455"), false, "Proxy URL with credentials must never appear in docker argv");
+      assert.equal(joinedArgs.includes("job:tok"), false, "Proxy token must never appear in docker argv");
+
+      for (const secretKey of [
+        "GIGBOTIC_MCP_TOKEN",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+      ]) {
+        const idx = dockerArgs.indexOf(secretKey);
+        assert.ok(idx > 0 && dockerArgs[idx - 1] === "-e", `Expected bare -e ${secretKey} in docker argv`);
+        assert.equal(
+          dockerArgs.some((a) => a.startsWith(`${secretKey}=`)),
+          false,
+          `${secretKey}=VALUE must never appear in docker argv`
+        );
+      }
+
+      const dockerSpawnEnv = buildDockerSpawnEnv({
+        baseEnv: { PATH: "/usr/bin:/bin", DOCKER_HOST: "unix:///var/run/docker.sock", OPENAI_API_KEY: "sk-host-secret" },
+        homeDir: "/home/runner-host",
+        jobMcpToken: "bw_job_secret",
+        proxyUrl: "http://job:tok@172.30.0.1:3455",
+      });
+      assert.equal(dockerSpawnEnv.GIGBOTIC_MCP_TOKEN, "bw_job_secret");
+      assert.equal(dockerSpawnEnv.HTTP_PROXY, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.HTTPS_PROXY, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.http_proxy, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.https_proxy, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.ALL_PROXY, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.all_proxy, "http://job:tok@172.30.0.1:3455");
+      assert.equal(dockerSpawnEnv.DOCKER_HOST, "unix:///var/run/docker.sock");
+      assert.equal(dockerSpawnEnv.OPENAI_API_KEY, undefined);
+
+      // Verify scrubRunnerOutput strips active tokens + common credential patterns
+      const rawLog = [
+        "MCP=bw_job_active_token_12345678",
+        "PROXY=http://job:deadbeef0123456789abcdef@172.30.0.1:3455",
+        "AUTH=Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "META=EAA1234567890abcdefghijklmnopQRS",
+        "WH=whsec_abcdef1234567890",
+        "RLY=rly_abcdef1234567890",
+      ].join("\n");
+      const scrubbed = scrubRunnerOutput(rawLog, {
+        jobMcpToken: "bw_job_active_token_12345678",
+        proxyToken: "deadbeef0123456789abcdef",
+        proxyUrl: "http://job:deadbeef0123456789abcdef@172.30.0.1:3455",
+      });
+      assert.equal(scrubbed.includes("bw_job_active_token_12345678"), false);
+      assert.equal(scrubbed.includes("deadbeef0123456789abcdef"), false);
+      assert.equal(scrubbed.includes("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"), false);
+      assert.equal(scrubbed.includes("EAA1234567890abcdefghijklmnopQRS"), false);
+      assert.equal(scrubbed.includes("whsec_abcdef1234567890"), false);
+      assert.equal(scrubbed.includes("rly_abcdef1234567890"), false);
+      assert.ok(scrubbed.includes("[REDACTED_MCP_TOKEN]"));
+      assert.ok(scrubbed.includes("Bearer [REDACTED]"));
+      assert.ok(scrubbed.includes("[REDACTED_OAUTH_TOKEN]"));
 
       envSetup.cleanup();
       assert.equal(fs.existsSync(envSetup.metaDir), false);

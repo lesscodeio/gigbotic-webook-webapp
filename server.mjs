@@ -19,6 +19,7 @@ import {
   buildAuthoritativeSystemPrompt,
   buildDockerContainerName,
   buildDockerRunArgs,
+  buildDockerSpawnEnv,
   buildHardenedCliInvocation,
   buildRunnerSecurityTelemetry,
   buildSanitizedChildEnv,
@@ -29,15 +30,20 @@ import {
   prepareHardenedJobEnvironment,
   probeDockerAvailability,
   resolveSandboxDriverConfig,
+  scrubRunnerOutput,
   sweepOrphanedDockerContainers,
 } from "./runner-sandbox.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = process.env.HOME || os.homedir();
 const BIN_DIR = path.join(HOME_DIR, ".local", "bin");
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.GIGBOTIC_DATA_DIR
+  ? path.resolve(process.env.GIGBOTIC_DATA_DIR)
+  : path.join(__dirname, "data");
 const PUBLIC_DIR = path.join(__dirname, "public");
-const JOB_LOGS_DIR = path.join(__dirname, "logs", "jobs");
+const JOB_LOGS_DIR = process.env.GIGBOTIC_JOB_LOGS_DIR
+  ? path.resolve(process.env.GIGBOTIC_JOB_LOGS_DIR)
+  : path.join(__dirname, "logs", "jobs");
 const ISOLATED_ROOT = path.join(HOME_DIR, ".gigbotic", "isolated-jobs");
 const RUNNER_META_ROOT = path.join(HOME_DIR, ".gigbotic", "runner-meta");
 const CORE_FILES_CACHE_ROOT = path.join(HOME_DIR, ".gigbotic", "core-files-cache");
@@ -45,8 +51,10 @@ const WEBHOOKS_FILE = path.join(DATA_DIR, "webhooks.json");
 const SETTINGS_FILE = path.join(DATA_DIR, "settings.json");
 const AUTH_FILE = path.join(DATA_DIR, "auth.json");
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(JOB_LOGS_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(JOB_LOGS_DIR, { recursive: true, mode: 0o700 });
+try { fs.chmodSync(DATA_DIR, 0o700); } catch {}
+try { fs.chmodSync(JOB_LOGS_DIR, 0o700); } catch {}
 fs.mkdirSync(ISOLATED_ROOT, { recursive: true, mode: 0o700 });
 fs.mkdirSync(RUNNER_META_ROOT, { recursive: true, mode: 0o700 });
 fs.mkdirSync(CORE_FILES_CACHE_ROOT, { recursive: true, mode: 0o700 });
@@ -192,6 +200,15 @@ function isRequestAuthenticated(req) {
 
 function isPublicProxied(req) {
   return req.headers["x-via-public-proxy"] === "1" || Boolean(req.headers["x-forwarded-for"]);
+}
+
+function isLoopbackAddress(addr) {
+  const ip = String(addr || "").trim();
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function isLocalOperatorRequest(req) {
+  return (!isPublicProxied(req) && isLoopbackAddress(req.socket?.remoteAddress)) || isRequestAuthenticated(req);
 }
 
 function securityHeaders(extra = {}) {
@@ -429,6 +446,8 @@ const runOutputs = new Map();
 const runOutputTotals = new Map(); // deliveryId -> monotonic total chars emitted
 const pendingQueue = [];
 let activeCount = 0;
+let draining = false;
+let drainingSince = null;
 
 function appendRunOutput(deliveryId, chunk) {
   const prev = runOutputs.get(deliveryId) || "";
@@ -616,8 +635,12 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   });
 
   const logFile = path.join(JOB_LOGS_DIR, `${safeJobDir}_${deliveryId.replace(/[^a-zA-Z0-9_-]/g, "_")}.log`);
-  const logStream = fs.createWriteStream(logFile, { flags: "a" });
+  const logStream = fs.createWriteStream(logFile, { flags: "a", mode: 0o600 });
+  logStream.on("open", () => {
+    try { fs.chmodSync(logFile, 0o600); } catch {}
+  });
   const startedAt = new Date().toISOString();
+  const activeSecrets = { jobMcpToken, proxyToken: "", proxyUrl: "" };
 
   activeCount += 1;
   upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "running", null, startedAt, null, logFile);
@@ -676,7 +699,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
         cacheRoot: CORE_FILES_CACHE_ROOT,
       });
     } catch (err) {
-      const msg = `[sandbox] Fail-closed preflight abort: ${err?.message || err}\n`;
+      const msg = scrubRunnerOutput(`[sandbox] Fail-closed preflight abort: ${err?.message || err}\n`, activeSecrets);
       logStream.write(msg);
       logStream.end();
       appendRunOutput(deliveryId, msg);
@@ -710,6 +733,8 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       allowExternalGitClone: executionPolicy.allowExternalGitClone,
       allowedUploadHosts: executionPolicy.allowedUploadHosts,
     });
+    activeSecrets.proxyToken = proxyHandle?.token || "";
+    activeSecrets.proxyUrl = proxyHandle?.proxyUrl || "";
   }
 
   let hardenedEnv;
@@ -735,7 +760,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
     if (proxyHandle) {
       try { proxyHandle.revoke(); } catch {}
     }
-    const msg = `[sandbox] Fail-closed workspace setup failed: ${err?.message || err}\n`;
+    const msg = scrubRunnerOutput(`[sandbox] Fail-closed workspace setup failed: ${err?.message || err}\n`, activeSecrets);
     logStream.write(msg);
     logStream.end();
     appendRunOutput(deliveryId, msg);
@@ -794,11 +819,13 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       cliArgs: cliInv.args,
       stdinInteractive: stdinPayload !== null,
     });
-    // Docker CLI runs on host with minimal host PATH only
-    spawnEnv = {
-      PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-      HOME: HOME_DIR,
-    };
+    // Docker CLI reads bare `-e KEY` secrets from spawnEnv without exposing them on argv
+    spawnEnv = buildDockerSpawnEnv({
+      baseEnv: process.env,
+      homeDir: HOME_DIR,
+      jobMcpToken,
+      proxyUrl: proxyHandle.proxyUrl,
+    });
   } else {
     const cliInv = buildHardenedCliInvocation({
       engine,
@@ -829,7 +856,10 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
     });
   }
 
-  const header = `[${startedAt}] Agent="${wh.name}" engine=${engine}${model ? ` model=${model}` : ""} job=${jobId} event=${event} driver=${sandboxDriver} sandbox=${executionPolicy.sandboxMode} net=${executionPolicy.networkPolicy} coreFiles=${coreFiles.bundleHash ? coreFiles.bundleHash.slice(0, 12) : "none"}\n$ ${path.basename(spawnBin)} ${spawnArgs.slice(0, Math.min(spawnArgs.length, 12)).join(" ")} ...\n\n`;
+  const header = scrubRunnerOutput(
+    `[${startedAt}] Agent="${wh.name}" engine=${engine}${model ? ` model=${model}` : ""} job=${jobId} event=${event} driver=${sandboxDriver} sandbox=${executionPolicy.sandboxMode} net=${executionPolicy.networkPolicy} coreFiles=${coreFiles.bundleHash ? coreFiles.bundleHash.slice(0, 12) : "none"}\n$ ${path.basename(spawnBin)} ${spawnArgs.slice(0, Math.min(spawnArgs.length, 12)).join(" ")} ...\n\n`,
+    activeSecrets
+  );
   logStream.write(header);
   appendRunOutput(deliveryId, header);
   broadcastRuns();
@@ -865,7 +895,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   }
 
   const onChunk = (chunk) => {
-    const text = chunk.toString("utf8");
+    const text = scrubRunnerOutput(chunk.toString("utf8"), activeSecrets);
     logStream.write(text);
     appendRunOutput(deliveryId, text);
   };
@@ -900,7 +930,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       resolve();
     };
     child.on("error", (err) => {
-      const msg = `[spawn error] ${err.message}\n`;
+      const msg = scrubRunnerOutput(`[spawn error] ${err.message}\n`, activeSecrets);
       logStream.write(msg);
       appendRunOutput(deliveryId, msg);
       finish(1, null);
@@ -930,6 +960,12 @@ function startWebhookRelay(wh) {
     void st.controller.stop().catch(() => {});
     st.controller = null;
   }
+  if (draining) {
+    st.status = wh.enabled === false ? "disabled" : "disconnected";
+    st.lastError = null;
+    broadcastWebhooks();
+    return;
+  }
   if (wh.enabled === false) {
     st.status = "disabled";
     st.lastError = null;
@@ -949,6 +985,12 @@ function startWebhookRelay(wh) {
 
   try {
     const internalForward = async (_dest, init) => {
+      if (draining) {
+        return new Response(JSON.stringify({ accepted: false, draining: true }), {
+          status: 503,
+          headers: { "Content-Type": "application/json", "Retry-After": "10" },
+        });
+      }
       const notification = JSON.parse(String(init?.body || "{}"));
       const idemKey = String(init?.headers?.["Idempotency-Key"] || notification?.id || "");
       st.lastDeliveryAt = new Date().toISOString();
@@ -1026,6 +1068,61 @@ function startWebhookRelay(wh) {
     console.error(`[relay] Failed starting "${wh.name}":`, st.lastError);
     broadcastWebhooks();
   }
+}
+
+function getHealthPayload() {
+  return {
+    ok: true,
+    pid: process.pid,
+    draining,
+    drainingSince,
+    webhooksTotal: webhooks.length,
+    webhooksConnected: webhooks.filter((w) => ensureRelayState(w.id).status === "connected").length,
+    activeRuns: activeCount,
+    queuedRuns: pendingQueue.length,
+    activeJobIds: Array.from(activeByJobKey.values()).map((r) => r.jobId),
+    clis: {
+      codex: cliInfo.codex.exists,
+      claude: cliInfo.claude.exists,
+      agy: cliInfo.agy.exists,
+    },
+  };
+}
+
+async function setDraining(nextDraining, reason = "operator") {
+  const wantDrain = Boolean(nextDraining);
+  if (wantDrain) {
+    if (!draining) {
+      draining = true;
+      drainingSince = new Date().toISOString();
+      console.log(
+        `[drain] Entering drain mode (reason=${reason}, activeRuns=${activeCount}, queuedRuns=${pendingQueue.length}) — pausing webhook intake; active jobs will finish uninterrupted.`
+      );
+      for (const wh of webhooks) {
+        await stopWebhookRelay(wh.id);
+      }
+      broadcastWebhooks();
+      broadcast("drain", { draining, drainingSince });
+      broadcastRuns();
+    }
+    return getHealthPayload();
+  }
+
+  if (draining) {
+    draining = false;
+    drainingSince = null;
+    console.log(`[drain] Resuming webhook intake (reason=${reason}) — reconnecting enabled webhook relays.`);
+    for (const wh of webhooks) {
+      if (wh.enabled !== false) {
+        startWebhookRelay(wh);
+      }
+    }
+    drainQueue();
+    broadcastWebhooks();
+    broadcast("drain", { draining, drainingSince });
+    broadcastRuns();
+  }
+  return getHealthPayload();
 }
 
 
@@ -1216,12 +1313,52 @@ function broadcastCliSessions() {
 }
 
 function isSameOrigin(req) {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
   const origin = req.headers.origin;
   if (!origin) return true; // non-browser or same-origin curl without Origin header
   try {
     const parsedOrigin = new URL(origin);
-    const expectedHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").toLowerCase();
+    if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+      return false;
+    }
+    const forwardedHost = String(req.headers["x-forwarded-host"] || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    const expectedHost = forwardedHost || String(req.headers.host || "").trim().toLowerCase();
+    if (!expectedHost) return false;
     return parsedOrigin.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function isStrictSameOriginForWs(req) {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== "string") return false;
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+      return false;
+    }
+    const forwardedHost = String(req.headers["x-forwarded-host"] || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    const expectedHost = forwardedHost || String(req.headers.host || "").trim().toLowerCase();
+    if (!expectedHost) return false;
+    if (parsedOrigin.host.toLowerCase() !== expectedHost) return false;
+    const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
+      .split(",")[0]
+      .trim()
+      .toLowerCase();
+    if (forwardedProto === "http" || forwardedProto === "https") {
+      if (parsedOrigin.protocol !== `${forwardedProto}:`) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -1423,6 +1560,8 @@ function getFullState() {
     ok: true,
     hostname: os.hostname(),
     nodeVersion: process.version,
+    draining,
+    drainingSince,
     settings,
     clis: cliInfo,
     webhooks: webhooks.map(sanitizeWebhookForUi),
@@ -1486,19 +1625,29 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // Watchdog healthcheck (direct loopback only — blocked via public proxy unless signed in)
-    if (req.method === "GET" && p === "/api/health" && (!proxied || isRequestAuthenticated(req))) {
-      sendJson(res, 200, {
-        ok: true,
-        webhooksTotal: webhooks.length,
-        webhooksConnected: webhooks.filter((w) => ensureRelayState(w.id).status === "connected").length,
-        activeRuns: activeCount,
-        queuedRuns: pendingQueue.length,
-        clis: {
-          codex: cliInfo.codex.exists,
-          claude: cliInfo.claude.exists,
-          agy: cliInfo.agy.exists,
-        },
-      });
+    if (req.method === "GET" && p === "/api/health" && isLocalOperatorRequest(req)) {
+      sendJson(res, 200, getHealthPayload());
+      return;
+    }
+
+    // Safe drain-then-restart control (direct loopback or authenticated console session only)
+    if (req.method === "POST" && p === "/api/drain") {
+      if (!isSameOrigin(req)) {
+        sendJson(res, 403, { ok: false, error: "Cross-origin request blocked." });
+        return;
+      }
+      if (!isLocalOperatorRequest(req)) {
+        sendJson(res, 401, { ok: false, error: "Authentication required." });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const nextDraining = body?.draining !== false;
+      const reason =
+        typeof body?.reason === "string" && body.reason.trim()
+          ? body.reason.trim().slice(0, 80)
+          : "api";
+      const status = await setDraining(nextDraining, reason);
+      sendJson(res, 200, status);
       return;
     }
 
@@ -1729,7 +1878,7 @@ const server = http.createServer(async (req, res) => {
       if (text === undefined) {
         const row = db.prepare("SELECT log_file FROM job_runs WHERE delivery_id = ?").get(deliveryId);
         if (row?.log_file && fs.existsSync(row.log_file)) {
-          text = fs.readFileSync(row.log_file, "utf8").slice(-MAX_RUN_OUTPUT_CHARS);
+          text = scrubRunnerOutput(fs.readFileSync(row.log_file, "utf8").slice(-MAX_RUN_OUTPUT_CHARS));
         } else {
           text = "";
         }
@@ -1900,7 +2049,17 @@ const server = http.createServer(async (req, res) => {
 
 server.on("upgrade", (req, socket) => {
   const url = new URL(req.url || "/", `http://${UI_HOST}:${UI_PORT}`);
-  if (url.pathname !== "/ws" || !isRequestAuthenticated(req)) {
+  if (url.pathname !== "/ws") {
+    socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (!isStrictSameOriginForWs(req)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (!isRequestAuthenticated(req)) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     socket.destroy();
     return;
@@ -1986,7 +2145,7 @@ server.on("upgrade", (req, socket) => {
               if (buf === undefined) {
                 const row = db.prepare("SELECT log_file FROM job_runs WHERE delivery_id = ?").get(deliveryId);
                 buf = row?.log_file && fs.existsSync(row.log_file)
-                  ? fs.readFileSync(row.log_file, "utf8").slice(-MAX_RUN_OUTPUT_CHARS)
+                  ? scrubRunnerOutput(fs.readFileSync(row.log_file, "utf8").slice(-MAX_RUN_OUTPUT_CHARS))
                   : "";
                 total = buf.length;
               }
@@ -2068,3 +2227,6 @@ const shutdown = async () => {
 };
 process.on("SIGINT", () => void shutdown());
 process.on("SIGTERM", () => void shutdown());
+process.on("SIGUSR2", () => {
+  void setDraining(true, "SIGUSR2");
+});

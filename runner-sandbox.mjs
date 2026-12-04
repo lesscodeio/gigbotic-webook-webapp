@@ -1497,6 +1497,113 @@ export function buildDockerContainerName(safeJobId, safeDeliveryId) {
 /**
  * Builds the exact hardened `docker run` argument vector for a single job turn.
  */
+export const DOCKER_SECRET_ENV_KEYS = new Set([
+  "GIGBOTIC_MCP_TOKEN",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+]);
+
+export function buildDockerSpawnEnv({
+  baseEnv = process.env,
+  homeDir = os.homedir(),
+  jobMcpToken = "",
+  proxyUrl = "",
+} = {}) {
+  const env = {
+    PATH: baseEnv?.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: homeDir,
+  };
+  for (const key of [
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "DOCKER_CONTEXT",
+  ]) {
+    if (baseEnv?.[key]) {
+      env[key] = String(baseEnv[key]);
+    }
+  }
+  if (jobMcpToken) {
+    env.GIGBOTIC_MCP_TOKEN = String(jobMcpToken);
+  }
+  if (proxyUrl) {
+    const p = String(proxyUrl);
+    env.HTTP_PROXY = p;
+    env.HTTPS_PROXY = p;
+    env.http_proxy = p;
+    env.https_proxy = p;
+    env.ALL_PROXY = p;
+    env.all_proxy = p;
+  }
+  return env;
+}
+
+export function scrubRunnerOutput(text, activeSecrets = null) {
+  if (typeof text !== "string" || !text) return "";
+  let out = text;
+
+  const exactReplacements = [];
+  if (Array.isArray(activeSecrets)) {
+    for (const s of activeSecrets) {
+      if (typeof s === "string" && s.length >= 6) {
+        exactReplacements.push([s, "[REDACTED_SECRET]"]);
+      }
+    }
+  } else if (activeSecrets && typeof activeSecrets === "object") {
+    if (typeof activeSecrets.jobMcpToken === "string" && activeSecrets.jobMcpToken.length >= 6) {
+      exactReplacements.push([activeSecrets.jobMcpToken, "[REDACTED_MCP_TOKEN]"]);
+    }
+    if (typeof activeSecrets.proxyToken === "string" && activeSecrets.proxyToken.length >= 6) {
+      exactReplacements.push([activeSecrets.proxyToken, "[REDACTED_PROXY_TOKEN]"]);
+    }
+    if (typeof activeSecrets.proxyUrl === "string" && activeSecrets.proxyUrl.includes("@")) {
+      const sanitizedProxyUrl = activeSecrets.proxyUrl.replace(
+        /(https?:\/\/[^:@/\s]+:)[^@\s]+(@)/i,
+        "$1[REDACTED]$2"
+      );
+      exactReplacements.push([activeSecrets.proxyUrl, sanitizedProxyUrl]);
+      try {
+        const parsed = new URL(activeSecrets.proxyUrl);
+        if (parsed.password && parsed.password.length >= 6) {
+          exactReplacements.push([parsed.password, "[REDACTED_PROXY_TOKEN]"]);
+        }
+      } catch {}
+    }
+    if (Array.isArray(activeSecrets.extraTokens)) {
+      for (const s of activeSecrets.extraTokens) {
+        if (typeof s === "string" && s.length >= 6) {
+          exactReplacements.push([s, "[REDACTED_SECRET]"]);
+        }
+      }
+    }
+  }
+
+  // Sort longest-first so full URLs/tokens are replaced before shorter substrings
+  exactReplacements.sort((a, b) => b[0].length - a[0].length);
+  for (const [secret, replacement] of exactReplacements) {
+    if (out.includes(secret)) {
+      out = out.split(secret).join(replacement);
+    }
+  }
+
+  out = out.replace(/(https?:\/\/job:)[^@\s"'<>]+(@)/gi, "$1[REDACTED]$2");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]");
+  out = out.replace(/\bbw_job_[A-Za-z0-9._~+/=-]{8,}/g, "[REDACTED_MCP_TOKEN]");
+  out = out.replace(/\bwhsec_[A-Za-z0-9._~+/=-]{8,}/g, "[REDACTED_WEBHOOK_SECRET]");
+  out = out.replace(/\brly_[A-Za-z0-9._~+/=-]{8,}/g, "[REDACTED_RELAY_TOKEN]");
+  out = out.replace(/\bEAA[A-Za-z0-9_-]{20,}/g, "[REDACTED_OAUTH_TOKEN]");
+  out = out.replace(/\bya29\.[A-Za-z0-9._-]{20,}/g, "[REDACTED_OAUTH_TOKEN]");
+  out = out.replace(/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}/g, "[REDACTED_API_KEY]");
+  out = out.replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}/g, "[REDACTED_GITHUB_TOKEN]");
+
+  return out;
+}
+
 export function buildDockerRunArgs({
   containerName,
   image = DEFAULT_RUNNER_IMAGE,
@@ -1644,13 +1751,8 @@ export function buildDockerRunArgs({
     GIGBOTIC_ISOLATED_JOB_ID: String(jobId || ""),
     GIGBOTIC_WORKER_REFERENCE: String(workerReference || ""),
     GIGBOTIC_MCP_ENDPOINT: String(mcpEndpoint || "https://gigbotic.com/mcp"),
-    ...(jobMcpToken ? { GIGBOTIC_MCP_TOKEN: jobMcpToken } : {}),
     ...(proxyUrl
       ? {
-          HTTP_PROXY: proxyUrl,
-          HTTPS_PROXY: proxyUrl,
-          http_proxy: proxyUrl,
-          https_proxy: proxyUrl,
           NO_PROXY: "",
           no_proxy: "",
         }
@@ -1658,7 +1760,29 @@ export function buildDockerRunArgs({
   };
 
   for (const [k, v] of Object.entries(containerEnv)) {
-    args.push("-e", `${k}=${v}`);
+    if (DOCKER_SECRET_ENV_KEYS.has(k)) {
+      args.push("-e", k);
+    } else {
+      args.push("-e", `${k}=${v}`);
+    }
+  }
+
+  // Pass secret-bearing environment variables as bare `-e KEY` (no `=VALUE` in argv)
+  // so Docker reads their values from `spawnEnv` without leaking them in `ps aux` / `/proc/<pid>/cmdline`.
+  if (jobMcpToken) {
+    args.push("-e", "GIGBOTIC_MCP_TOKEN");
+  }
+  if (proxyUrl) {
+    for (const proxyKey of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "ALL_PROXY",
+      "all_proxy",
+    ]) {
+      args.push("-e", proxyKey);
+    }
   }
 
   args.push(image, cliCommand, ...cliArgs);

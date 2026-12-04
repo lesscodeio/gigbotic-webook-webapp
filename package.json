@@ -13,7 +13,8 @@
     "docker:build": "docker build -t gigbotic-runner:latest -f docker/Dockerfile.runner .",
     "set-password": "bash scripts/set-password.sh",
     "pm2:start": "pm2 start ecosystem.config.cjs --update-env && pm2 save",
-    "pm2:restart": "pm2 restart gigbotic-managed-relay --update-env",
+    "pm2:restart": "bash deploy.sh --skip-pull",
+    "deploy": "bash deploy.sh",
     "pm2:logs": "pm2 logs gigbotic-managed-relay --lines 60"
   }
 }
