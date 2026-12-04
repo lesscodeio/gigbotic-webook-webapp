@@ -105,6 +105,19 @@ describe("Layer 4 — CLI Sandbox Flag Matrix (zero --dangerously-* flags)", () 
           if (sandboxMode === "mcp_only") {
             assert.ok(agySettings.permissions.deny.includes("command(*)"));
             assert.ok(agySettings.permissions.deny.includes("write_file(*)"));
+            assert.ok(agySettings.permissions.deny.includes("search_web(*)"));
+            assert.ok(agySettings.permissions.deny.includes("read_url_content(*)"));
+          } else if (sandboxMode === "read_only") {
+            assert.ok(agySettings.permissions.deny.includes("search_web(*)"));
+            assert.ok(agySettings.permissions.deny.includes("read_url_content(*)"));
+          } else {
+            const lockedWs = buildAgySessionSettings({
+              executionPolicy: normalizeExecutionPolicy({
+                executionPolicy: { sandboxMode: "workspace_write", networkPolicy: "locked", allowShell: true },
+              }),
+            });
+            assert.ok(lockedWs.permissions.deny.includes("search_web(*)"));
+            assert.ok(lockedWs.permissions.deny.includes("read_url_content(*)"));
           }
         }
       });

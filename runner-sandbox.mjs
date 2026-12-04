@@ -878,6 +878,7 @@ export function buildAgySessionSettings({ executionPolicy, inDocker = false }) {
         "replace_file_content(*)",
         "web_fetch(*)",
         "web_search(*)",
+        "search_web(*)",
         "read_url_content(*)",
       ],
     };
@@ -892,6 +893,8 @@ export function buildAgySessionSettings({ executionPolicy, inDocker = false }) {
         "replace_file_content(*)",
         "web_fetch(*)",
         "web_search(*)",
+        "search_web(*)",
+        "read_url_content(*)",
       ],
     };
   } else {
@@ -903,7 +906,7 @@ export function buildAgySessionSettings({ executionPolicy, inDocker = false }) {
       deny.push("command(*)", "run_command(*)");
     }
     if (executionPolicy.networkPolicy === "locked") {
-      deny.push("web_fetch(*)", "web_search(*)", "read_url_content(*)");
+      deny.push("web_fetch(*)", "web_search(*)", "search_web(*)", "read_url_content(*)");
     }
     permissions = {
       allow,
