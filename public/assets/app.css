@@ -167,7 +167,7 @@
   max-width: 1360px;
   min-width: 0;
   margin: 0 auto;
-  padding: max(16px, env(safe-area-inset-top)) 14px max(56px, env(safe-area-inset-bottom));
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) max(56px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -175,7 +175,7 @@
 
 @media (min-width: 640px) {
   .shell {
-    padding: 20px 24px 64px;
+    padding: max(20px, env(safe-area-inset-top, 0px)) max(24px, env(safe-area-inset-right, 0px)) max(64px, env(safe-area-inset-bottom, 0px)) max(24px, env(safe-area-inset-left, 0px));
     gap: 22px;
   }
 }
@@ -650,7 +650,7 @@
   line-height: 1.58;
   white-space: pre-wrap;
   word-break: break-word;
-  min-height: 320px;
+  min-height: min(320px, 48dvh);
   max-height: 62dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -827,5 +827,10 @@
 
   .oauth-helper-form .btn {
     width: 100%;
+  }
+
+  .meta-copy-btn {
+    width: 36px;
+    height: 36px;
   }
 }
