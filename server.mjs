@@ -12,6 +12,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { createWebhookHandler, startRelayReceiver } from "./gigbotic-webhook-receiver.mjs";
+import { parseConnectionBundle } from "./public/assets/ui/diagnostics.js";
 import { createEgressProxyServer } from "./egress-proxy.mjs";
 import {
   DEFAULT_RUNNER_VERSION,
@@ -250,10 +251,56 @@ db.exec(`
     finished_at TEXT,
     log_file TEXT
   );
+  CREATE TABLE IF NOT EXISTS delivery_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id TEXT NOT NULL,
+    webhook_entry_id TEXT NOT NULL,
+    webhook_name TEXT NOT NULL,
+    event TEXT,
+    job_id TEXT,
+    agent_id TEXT,
+    received_at TEXT NOT NULL,
+    signature_verified INTEGER NOT NULL DEFAULT 0,
+    decrypted INTEGER NOT NULL DEFAULT 0,
+    acked INTEGER NOT NULL DEFAULT 0,
+    via_http_fallback INTEGER NOT NULL DEFAULT 0,
+    status_code INTEGER,
+    ack_latency_ms INTEGER,
+    diagnostic_code TEXT,
+    error_message TEXT,
+    runner_state TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_delivery_logs_received_at ON delivery_logs(received_at DESC);
 `);
 
 const insertDeliveryStmt = db.prepare(
   "INSERT OR IGNORE INTO processed_deliveries (idempotency_key, webhook_entry_id, job_id, agent_id, event, received_at) VALUES (?, ?, ?, ?, ?, ?)"
+);
+const insertDeliveryLogStmt = db.prepare(`
+  INSERT INTO delivery_logs (
+    delivery_id, webhook_entry_id, webhook_name, event, job_id, agent_id,
+    received_at, signature_verified, decrypted, acked, via_http_fallback,
+    status_code, ack_latency_ms, diagnostic_code, error_message, runner_state
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const updateDeliveryLogAckStmt = db.prepare(`
+  UPDATE delivery_logs
+  SET acked = ?, via_http_fallback = ?, ack_latency_ms = COALESCE(?, ack_latency_ms),
+      status_code = COALESCE(?, status_code), diagnostic_code = COALESCE(diagnostic_code, ?),
+      error_message = COALESCE(error_message, ?)
+  WHERE id = ?
+`);
+const updateDeliveryLogRunnerByDeliveryIdStmt = db.prepare(`
+  UPDATE delivery_logs
+  SET runner_state = ?
+  WHERE delivery_id = ? AND webhook_entry_id = ?
+`);
+const pruneDeliveryLogsStmt = db.prepare(`
+  DELETE FROM delivery_logs
+  WHERE id NOT IN (SELECT id FROM delivery_logs ORDER BY id DESC LIMIT 200)
+`);
+const listRecentDeliveriesStmt = db.prepare(
+  "SELECT * FROM delivery_logs ORDER BY id DESC LIMIT 100"
 );
 const upsertRunStmt = db.prepare(`
   INSERT INTO job_runs (delivery_id, webhook_entry_id, webhook_name, job_id, agent_id, event, engine, status, exit_code, started_at, finished_at, log_file)
@@ -398,6 +445,12 @@ function ensureRelayState(entryId) {
       lastError: null,
       deliveryCount: 0,
       testCount: 0,
+      latencyMs: null,
+      serverTimeMs: null,
+      clockSkewMs: null,
+      lastPongAt: null,
+      lastActivityAt: null,
+      watchdogReconnects: 0,
     });
   }
   return relayStates.get(entryId);
@@ -430,8 +483,123 @@ function sanitizeWebhookForUi(wh) {
       lastError: st.lastError,
       deliveryCount: st.deliveryCount,
       testCount: st.testCount,
+      latencyMs: st.latencyMs,
+      serverTimeMs: st.serverTimeMs,
+      clockSkewMs: st.clockSkewMs,
+      lastPongAt: st.lastPongAt,
+      lastActivityAt: st.lastActivityAt,
+      watchdogReconnects: st.watchdogReconnects,
     },
   };
+}
+
+function getDeliveriesSnapshot() {
+  const rows = listRecentDeliveriesStmt.all();
+  return rows.map((r) => ({
+    id: r.id,
+    deliveryId: r.delivery_id,
+    webhookEntryId: r.webhook_entry_id,
+    webhookName: r.webhook_name,
+    event: r.event || "unknown",
+    jobId: r.job_id || null,
+    agentId: r.agent_id || null,
+    receivedAt: r.received_at,
+    signatureVerified: Boolean(r.signature_verified),
+    decrypted: Boolean(r.decrypted),
+    acked: Boolean(r.acked),
+    viaHttpFallback: Boolean(r.via_http_fallback),
+    statusCode: r.status_code,
+    ackLatencyMs: r.ack_latency_ms,
+    diagnosticCode: r.diagnostic_code || null,
+    errorMessage: r.error_message || null,
+    runnerState: r.runner_state || null,
+  }));
+}
+
+function broadcastDeliveries() {
+  broadcast("deliveries", getDeliveriesSnapshot());
+}
+
+const pendingDeliveryRowIds = new Map(); // `${webhookEntryId}::${deliveryId}` -> rowid
+
+function recordDeliveryEvent(wh, ev) {
+  const deliveryId = String(ev?.deliveryId || `dlv_${Date.now()}`);
+  const res = insertDeliveryLogStmt.run(
+    deliveryId,
+    wh.id,
+    wh.name,
+    String(ev?.event || "unknown"),
+    ev?.jobId ? String(ev.jobId) : null,
+    ev?.agentId ? String(ev.agentId) : null,
+    String(ev?.receivedAt || new Date().toISOString()),
+    ev?.signatureVerified ? 1 : 0,
+    ev?.decrypted ? 1 : 0,
+    0,
+    0,
+    typeof ev?.statusCode === "number" ? ev.statusCode : null,
+    typeof ev?.ackLatencyMs === "number" ? Math.round(ev.ackLatencyMs) : null,
+    ev?.diagnosticCode ? String(ev.diagnosticCode) : null,
+    ev?.errorMessage ? String(ev.errorMessage).slice(0, 500) : null,
+    ev?.runnerState ? String(ev.runnerState) : null
+  );
+  const rowId = Number(res.lastInsertRowid);
+  const key = `${wh.id}::${deliveryId}`;
+  pendingDeliveryRowIds.set(key, rowId);
+  if (pendingDeliveryRowIds.size > 300) {
+    const firstKey = pendingDeliveryRowIds.keys().next().value;
+    if (firstKey) pendingDeliveryRowIds.delete(firstKey);
+  }
+  try { pruneDeliveryLogsStmt.run(); } catch {}
+  broadcastDeliveries();
+  return rowId;
+}
+
+function markDeliveryAcked(wh, { ack, viaHttpFallback, delivered }) {
+  if (!ack?.deliveryId) return;
+  const key = `${wh.id}::${ack.deliveryId}`;
+  const rowId = pendingDeliveryRowIds.get(key);
+  if (rowId) {
+    pendingDeliveryRowIds.delete(key);
+    updateDeliveryLogAckStmt.run(
+      delivered ? 1 : 0,
+      viaHttpFallback ? 1 : 0,
+      typeof ack.ackLatencyMs === "number" ? Math.round(ack.ackLatencyMs) : null,
+      typeof ack.statusCode === "number" ? ack.statusCode : null,
+      ack.error ? String(ack.error) : null,
+      ack.message ? String(ack.message).slice(0, 500) : null,
+      rowId
+    );
+    broadcastDeliveries();
+  } else if (!ack.ok) {
+    // Frame failed before createWebhookHandler ran (e.g. INVALID_ENVELOPE or HANDLER_ERROR)
+    insertDeliveryLogStmt.run(
+      String(ack.deliveryId),
+      wh.id,
+      wh.name,
+      "unknown",
+      null,
+      wh.agentId || null,
+      new Date().toISOString(),
+      0,
+      0,
+      delivered ? 1 : 0,
+      viaHttpFallback ? 1 : 0,
+      typeof ack.statusCode === "number" ? ack.statusCode : 500,
+      typeof ack.ackLatencyMs === "number" ? Math.round(ack.ackLatencyMs) : null,
+      ack.error ? String(ack.error) : "HANDLER_ERROR",
+      ack.message ? String(ack.message).slice(0, 500) : null,
+      "rejected"
+    );
+    try { pruneDeliveryLogsStmt.run(); } catch {}
+    broadcastDeliveries();
+  }
+}
+
+function updateDeliveryRunnerState(webhookEntryId, deliveryId, runnerState) {
+  try {
+    const res = updateDeliveryLogRunnerByDeliveryIdStmt.run(runnerState, deliveryId, webhookEntryId);
+    if (res.changes > 0) broadcastDeliveries();
+  } catch {}
 }
 
 function broadcastWebhooks() {
@@ -644,6 +812,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
 
   activeCount += 1;
   upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "running", null, startedAt, null, logFile);
+  updateDeliveryRunnerState(wh.id, deliveryId, "running");
   runOutputs.set(deliveryId, "");
 
   let useDocker = false;
@@ -667,6 +836,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
     appendRunOutput(deliveryId, errMsg);
     activeCount = Math.max(0, activeCount - 1);
     upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
+    updateDeliveryRunnerState(wh.id, deliveryId, "failed");
     broadcastRuns();
     drainQueue();
     return;
@@ -705,6 +875,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       appendRunOutput(deliveryId, msg);
       activeCount = Math.max(0, activeCount - 1);
       upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
+      updateDeliveryRunnerState(wh.id, deliveryId, "failed");
       broadcastRuns();
       drainQueue();
       return;
@@ -766,6 +937,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
     appendRunOutput(deliveryId, msg);
     activeCount = Math.max(0, activeCount - 1);
     upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
+    updateDeliveryRunnerState(wh.id, deliveryId, "failed");
     broadcastRuns();
     drainQueue();
     return;
@@ -926,6 +1098,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       if (activeByJobKey.get(jobKey) === activeRec) activeByJobKey.delete(jobKey);
       activeCount = Math.max(0, activeCount - 1);
       upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, status, code ?? 1, startedAt, finishedAt, logFile);
+      updateDeliveryRunnerState(wh.id, deliveryId, status);
       broadcastRuns();
       resolve();
     };
@@ -1022,42 +1195,77 @@ function startWebhookRelay(wh) {
         mcpEndpoint: wh.mcpEndpoint || settings.mcpEndpoint,
         runnerUrl: "http://127.0.0.1:3090/internal",
         runnerToken: "in_process",
+        onDeliveryEvent: (ev) => {
+          recordDeliveryEvent(wh, ev);
+          if (ev.event === "webhook.test" && ev.ok) {
+            st.lastDeliveryAt = ev.receivedAt || new Date().toISOString();
+            st.lastEvent = `webhook.test (200 OK · ${ev.ackLatencyMs ?? 0}ms)`;
+            st.testCount += 1;
+            st.lastError = null;
+            broadcastWebhooks();
+          } else if (!ev.ok) {
+            const codePart = ev.diagnosticCode ? `${ev.diagnosticCode}: ` : "";
+            st.lastError = `HTTP ${ev.statusCode ?? 401} ${codePart}${ev.errorMessage || "Rejected delivery"}`.slice(0, 260);
+            broadcastWebhooks();
+          }
+        },
       },
       internalForward
     );
 
     const wrappedHandler = async (request) => {
-      const response = await baseHandler(request);
-      if (response.status === 200) {
-        st.lastDeliveryAt = new Date().toISOString();
-        st.lastEvent = "webhook.test (200 OK)";
-        st.testCount += 1;
-        st.lastError = null;
-        broadcastWebhooks();
-      } else if (!response.ok) {
-        st.lastError = `Rejected delivery (HTTP ${response.status})`;
-        broadcastWebhooks();
-      }
-      return response;
+      return baseHandler(request);
     };
 
     st.controller = startRelayReceiver({
       handler: wrappedHandler,
       relayUrl: wh.relayUrl,
       relayToken: wh.relayToken,
-      onConnected: () => {
+      onConnected: (telemetry) => {
         st.status = "connected";
         st.lastConnectedAt = new Date().toISOString();
         st.lastError = null;
+        if (telemetry) {
+          st.latencyMs = telemetry.latencyMs ?? st.latencyMs;
+          st.serverTimeMs = telemetry.serverTimeMs ?? st.serverTimeMs;
+          st.clockSkewMs = telemetry.clockSkewMs ?? st.clockSkewMs;
+          st.lastPongAt = telemetry.lastPongAt ?? st.lastPongAt;
+          st.lastActivityAt = telemetry.lastActivityAt ?? st.lastActivityAt;
+          st.watchdogReconnects = telemetry.watchdogReconnects ?? st.watchdogReconnects;
+        }
         console.log(`[relay] Connected "${wh.name}" (${wh.webhookId}) -> ${wh.relayUrl}`);
         broadcastWebhooks();
+      },
+      onDisconnected: (info) => {
+        if (st.status !== "auth_error" && st.status !== "disabled") {
+          st.status = "reconnecting";
+          if (info?.lastError) st.lastError = info.lastError;
+          broadcastWebhooks();
+        }
+      },
+      onTelemetry: (telemetry) => {
+        if (!telemetry) return;
+        st.latencyMs = telemetry.latencyMs;
+        st.serverTimeMs = telemetry.serverTimeMs;
+        st.clockSkewMs = telemetry.clockSkewMs;
+        st.lastPongAt = telemetry.lastPongAt;
+        st.lastActivityAt = telemetry.lastActivityAt;
+        st.watchdogReconnects = telemetry.watchdogReconnects ?? st.watchdogReconnects;
+        if (telemetry.status === "reconnecting" && st.status !== "auth_error" && st.status !== "disabled") {
+          st.status = "reconnecting";
+          if (telemetry.lastError) st.lastError = telemetry.lastError;
+        }
+        broadcastWebhooks();
+      },
+      onDeliveryAck: (ackInfo) => {
+        markDeliveryAcked(wh, ackInfo);
       },
       onFatal: (info) => {
         st.status = "auth_error";
         st.controller = null;
-        st.lastError = info.closeCode === 4001
+        st.lastError = info.message || (info.closeCode === 4001
           ? "Relay token revoked or rotated (close 4001). Update token from Creator Studio."
-          : `Relay rejected connection (HTTP ${info.statusCode || "error"}). Check Relay URL & Token.`;
+          : `Relay rejected connection (HTTP ${info.statusCode || "error"}). Check Relay URL & Token.`);
         console.error(`[relay] Fatal for "${wh.name}": ${st.lastError}`);
         broadcastWebhooks();
       },
@@ -1070,14 +1278,42 @@ function startWebhookRelay(wh) {
   }
 }
 
+function getAggregateRelayClockMetrics() {
+  let clockSkewMs = null;
+  let relayLatencyMs = null;
+  for (const wh of webhooks) {
+    const st = ensureRelayState(wh.id);
+    if (st.status === "connected" && typeof st.clockSkewMs === "number") {
+      clockSkewMs = st.clockSkewMs;
+      if (typeof st.latencyMs === "number") relayLatencyMs = st.latencyMs;
+      break;
+    }
+  }
+  if (clockSkewMs === null) {
+    for (const wh of webhooks) {
+      const st = ensureRelayState(wh.id);
+      if (typeof st.clockSkewMs === "number") {
+        clockSkewMs = st.clockSkewMs;
+        if (typeof st.latencyMs === "number") relayLatencyMs = st.latencyMs;
+        break;
+      }
+    }
+  }
+  return { clockSkewMs, relayLatencyMs };
+}
+
 function getHealthPayload() {
+  const { clockSkewMs, relayLatencyMs } = getAggregateRelayClockMetrics();
   return {
     ok: true,
+    version: "1.1.0",
     pid: process.pid,
     draining,
     drainingSince,
     webhooksTotal: webhooks.length,
     webhooksConnected: webhooks.filter((w) => ensureRelayState(w.id).status === "connected").length,
+    clockSkewMs,
+    relayLatencyMs,
     activeRuns: activeCount,
     queuedRuns: pendingQueue.length,
     activeJobIds: Array.from(activeByJobKey.values()).map((r) => r.jobId),
@@ -1555,16 +1791,341 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(JSON.stringify(data));
 }
 
+async function probeHttpEndpoint(urlStr, timeoutMs = 4_000) {
+  const startedMs = Date.now();
+  try {
+    const res = await fetch(urlStr, {
+      method: "GET",
+      redirect: "follow",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Math.max(0, Date.now() - startedMs);
+    const dateHeader = res.headers.get("date");
+    const serverDateMs = dateHeader ? Date.parse(dateHeader) : NaN;
+    let bodyText = "";
+    try {
+      bodyText = (await res.text()).slice(0, 512);
+    } catch {}
+    return {
+      reachable: true,
+      ok: res.ok,
+      status: res.status,
+      latencyMs,
+      serverDateMs: Number.isFinite(serverDateMs) ? serverDateMs : null,
+      bodyText,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      ok: false,
+      status: 0,
+      latencyMs: Math.max(0, Date.now() - startedMs),
+      serverDateMs: null,
+      bodyText: "",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+let lastDoctorReport = null;
+
+async function runSystemDoctor() {
+  const relayHealthUrl =
+    String(process.env.GIGBOTIC_RELAY_HEALTH_URL || "").trim() ||
+    "https://webhook.gigbotic.com/health";
+  const mcpUrl = String(settings.mcpEndpoint || "https://gigbotic.com/mcp").trim();
+
+  const [relayProbe, mcpProbe, authStatus] = await Promise.all([
+    probeHttpEndpoint(relayHealthUrl, 4_000),
+    probeHttpEndpoint(mcpUrl, 4_000),
+    getCliAuthStatus(),
+  ]);
+
+  // Refresh CLI version info cleanly
+  const freshClis = {
+    codex: probeCli("codex"),
+    claude: probeCli("claude"),
+    agy: probeCli("agy"),
+  };
+  cliInfo.codex = freshClis.codex;
+  cliInfo.claude = freshClis.claude;
+  cliInfo.agy = freshClis.agy;
+
+  const dockerProbe =
+    SANDBOX_DRIVER_CFG.mode === "native"
+      ? { available: false, reason: "native_configured" }
+      : probeDockerAvailability(SANDBOX_DRIVER_CFG.image);
+
+  const checks = [];
+
+  // 1. Managed Relay Cloud reachability
+  if (relayProbe.ok) {
+    checks.push({
+      id: "relay_health",
+      label: "Managed Relay Cloud",
+      status: "ok",
+      summary: `Reachable (${relayProbe.status} OK · ${relayProbe.latencyMs}ms)`,
+      detail: relayHealthUrl,
+      hint: null,
+    });
+  } else if (relayProbe.reachable) {
+    checks.push({
+      id: "relay_health",
+      label: "Managed Relay Cloud",
+      status: "warning",
+      summary: `Responded HTTP ${relayProbe.status} (${relayProbe.latencyMs}ms)`,
+      detail: relayHealthUrl,
+      hint: "Verify webhook.gigbotic.com health or check outbound HTTPS proxy settings.",
+    });
+  } else {
+    checks.push({
+      id: "relay_health",
+      label: "Managed Relay Cloud",
+      status: "error",
+      summary: `Unreachable (${relayProbe.error || "network error"})`,
+      detail: relayHealthUrl,
+      hint: "Ensure outbound HTTPS/WSS (port 443) to webhook.gigbotic.com is allowed by your firewall.",
+    });
+  }
+
+  // 2. Live WSS Relay State
+  const enabledWebhooks = webhooks.filter((w) => w.enabled !== false);
+  const connectedWebhooks = enabledWebhooks.filter((w) => ensureRelayState(w.id).status === "connected");
+  const authErrorWebhooks = enabledWebhooks.filter((w) => ensureRelayState(w.id).status === "auth_error");
+  const { clockSkewMs: wsClockSkewMs, relayLatencyMs } = getAggregateRelayClockMetrics();
+
+  if (enabledWebhooks.length === 0) {
+    checks.push({
+      id: "relay_wss",
+      label: "Live WSS Tunnel",
+      status: "warning",
+      summary: "No enabled Managed Relay agents",
+      detail: `${webhooks.length} total configured`,
+      hint: "Click '+ Add Managed Relay Agent' and paste your Connection Bundle from Creator Studio.",
+    });
+  } else if (authErrorWebhooks.length > 0) {
+    checks.push({
+      id: "relay_wss",
+      label: "Live WSS Tunnel",
+      status: "error",
+      summary: `${authErrorWebhooks.length} agent(s) rejected with Auth Error`,
+      detail: authErrorWebhooks.map((w) => `${w.name}: ${ensureRelayState(w.id).lastError || "auth_error"}`).join(" • "),
+      hint: "Copy the latest Connection Bundle from Creator Studio, click Edit on the failing agent, and paste it.",
+    });
+  } else if (connectedWebhooks.length === enabledWebhooks.length) {
+    checks.push({
+      id: "relay_wss",
+      label: "Live WSS Tunnel",
+      status: "ok",
+      summary: `${connectedWebhooks.length} / ${enabledWebhooks.length} connected${typeof relayLatencyMs === "number" ? ` · ${relayLatencyMs}ms ping` : ""}`,
+      detail: "Protocol v2 · 20s heartbeat + 35s silence watchdog active",
+      hint: null,
+    });
+  } else {
+    checks.push({
+      id: "relay_wss",
+      label: "Live WSS Tunnel",
+      status: "warning",
+      summary: `${connectedWebhooks.length} / ${enabledWebhooks.length} connected`,
+      detail: enabledWebhooks
+        .filter((w) => ensureRelayState(w.id).status !== "connected")
+        .map((w) => `${w.name} (${ensureRelayState(w.id).status})`)
+        .join(", "),
+      hint: "Check network connectivity or click Reconnect on offline agent cards.",
+    });
+  }
+
+  // 3. System Clock Skew (prefers WS serverTimeMs, falls back to relay HTTP Date header)
+  const effectiveSkewMs =
+    typeof wsClockSkewMs === "number"
+      ? wsClockSkewMs
+      : typeof relayProbe.serverDateMs === "number"
+        ? Math.round(Date.now() - relayProbe.serverDateMs)
+        : null;
+  if (effectiveSkewMs === null) {
+    checks.push({
+      id: "clock_skew",
+      label: "System Clock Sync",
+      status: "warning",
+      summary: "Awaiting relay serverTimeMs",
+      detail: "Connect a Managed Relay or ensure webhook.gigbotic.com is reachable",
+      hint: "Clock drift > 300s causes 401 CLOCK_SKEW rejections.",
+    });
+  } else {
+    const absSkewMs = Math.abs(effectiveSkewMs);
+    const skewSec = (effectiveSkewMs / 1000).toFixed(1);
+    if (absSkewMs <= 30_000) {
+      checks.push({
+        id: "clock_skew",
+        label: "System Clock Sync",
+        status: "ok",
+        summary: `Synchronized (${effectiveSkewMs >= 0 ? "+" : ""}${effectiveSkewMs}ms)`,
+        detail: typeof wsClockSkewMs === "number" ? "Measured via WSS serverTimeMs" : "Estimated via HTTPS Date header",
+        hint: null,
+      });
+    } else if (absSkewMs <= 240_000) {
+      checks.push({
+        id: "clock_skew",
+        label: "System Clock Sync",
+        status: "warning",
+        summary: `Clock drift ${effectiveSkewMs >= 0 ? "+" : ""}${skewSec}s`,
+        detail: "Approaching ±300s replay verification limit",
+        hint: "Sync server time with NTP: sudo timedatectl set-ntp true",
+      });
+    } else {
+      checks.push({
+        id: "clock_skew",
+        label: "System Clock Sync",
+        status: "error",
+        summary: `Critical clock skew (${effectiveSkewMs >= 0 ? "+" : ""}${skewSec}s)`,
+        detail: "Outside ±300s webhook replay window — deliveries will fail with 401 CLOCK_SKEW",
+        hint: "Immediately sync host clock: sudo timedatectl set-ntp true && sudo chronyc makestep",
+      });
+    }
+  }
+
+  // 4. Gigbotic /mcp reachability
+  if (mcpProbe.reachable && mcpProbe.status > 0 && mcpProbe.status < 500) {
+    checks.push({
+      id: "mcp_endpoint",
+      label: "Gigbotic MCP Endpoint",
+      status: "ok",
+      summary: `Reachable (HTTP ${mcpProbe.status} · ${mcpProbe.latencyMs}ms)`,
+      detail: mcpUrl,
+      hint: null,
+    });
+  } else if (mcpProbe.reachable) {
+    checks.push({
+      id: "mcp_endpoint",
+      label: "Gigbotic MCP Endpoint",
+      status: "warning",
+      summary: `Returned HTTP ${mcpProbe.status} (${mcpProbe.latencyMs}ms)`,
+      detail: mcpUrl,
+      hint: "Gigbotic MCP returned a 5xx response. Retry shortly.",
+    });
+  } else {
+    checks.push({
+      id: "mcp_endpoint",
+      label: "Gigbotic MCP Endpoint",
+      status: "error",
+      summary: `Unreachable (${mcpProbe.error || "network error"})`,
+      detail: mcpUrl,
+      hint: "Verify DNS and outbound HTTPS access to gigbotic.com/mcp.",
+    });
+  }
+
+  // 5. Docker Daemon & Sandbox Health
+  if (SANDBOX_DRIVER_CFG.mode === "native") {
+    checks.push({
+      id: "docker_sandbox",
+      label: "Runner Sandbox",
+      status: "warning",
+      summary: "Native CLI sandbox mode configured",
+      detail: "GIGBOTIC_SANDBOX_DRIVER=native",
+      hint: "For stronger job isolation, enable Docker sandbox and build gigbotic-runner:latest.",
+    });
+  } else if (dockerProbe.available) {
+    checks.push({
+      id: "docker_sandbox",
+      label: "Docker Sandbox",
+      status: "ok",
+      summary: `Docker ready (${SANDBOX_DRIVER_CFG.image})`,
+      detail: dockerEgressProxy ? "Egress allowlist proxy active" : "Egress proxy initializes on first job",
+      hint: null,
+    });
+  } else {
+    const strictDocker = SANDBOX_DRIVER_CFG.mode === "docker" || SANDBOX_DRIVER_CFG.requireDocker;
+    checks.push({
+      id: "docker_sandbox",
+      label: "Docker Sandbox",
+      status: strictDocker ? "error" : "warning",
+      summary: `Unavailable (${dockerProbe.reason || "docker_missing"})`,
+      detail: strictDocker
+        ? "Strict Docker mode enabled — workspace_write jobs will fail closed"
+        : "Auto mode will fall back to native CLI sandbox",
+      hint: "Ensure Docker daemon is running and run `npm run docker:build` to build gigbotic-runner:latest.",
+    });
+  }
+
+  // 6. CLI Runners (--version + login status)
+  const usedEngines = new Set(enabledWebhooks.map((w) => w.engine || "codex"));
+  const cliEntries = [
+    { key: "codex", label: "Codex CLI", loginCmd: "codex login --device-auth" },
+    { key: "claude", label: "Claude Code CLI", loginCmd: "claude auth login" },
+    { key: "agy", label: "Antigravity CLI", loginCmd: "agy" },
+  ];
+  for (const item of cliEntries) {
+    const info = freshClis[item.key] || {};
+    const auth = authStatus[item.key] || {};
+    const isRequired = usedEngines.has(item.key);
+    if (!info.exists) {
+      checks.push({
+        id: `cli_${item.key}`,
+        label: item.label,
+        status: isRequired ? "error" : "warning",
+        summary: "Not installed in ~/.local/bin",
+        detail: info.path || "",
+        hint: isRequired
+          ? `An enabled agent uses ${item.key}. Install ${item.key} or switch the agent's CLI engine.`
+          : `Optional unless you configure an agent using ${item.key}.`,
+      });
+    } else if (auth.authenticated) {
+      checks.push({
+        id: `cli_${item.key}`,
+        label: item.label,
+        status: "ok",
+        summary: `${auth.summary || "Authenticated"}${info.version ? ` · ${info.version}` : ""}`,
+        detail: info.path || "",
+        hint: null,
+      });
+    } else {
+      checks.push({
+        id: `cli_${item.key}`,
+        label: item.label,
+        status: isRequired ? "error" : "warning",
+        summary: `Not signed in${info.version ? ` (${info.version})` : ""}`,
+        detail: auth.summary || "Authentication required",
+        hint: `Open the Terminal tab and run \`${item.loginCmd}\` to authenticate.`,
+      });
+    }
+  }
+
+  const hasError = checks.some((c) => c.status === "error");
+  const hasWarning = checks.some((c) => c.status === "warning");
+  const overall = hasError ? "error" : hasWarning ? "warning" : "ok";
+
+  const report = {
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    overall,
+    clockSkewMs: effectiveSkewMs,
+    relayLatencyMs: relayLatencyMs ?? (relayProbe.reachable ? relayProbe.latencyMs : null),
+    authStatus,
+    clis: freshClis,
+    checks,
+  };
+  lastDoctorReport = report;
+  broadcast("doctor", report);
+  return report;
+}
+
 function getFullState() {
+  const { clockSkewMs, relayLatencyMs } = getAggregateRelayClockMetrics();
   return {
     ok: true,
+    version: "1.1.0",
     hostname: os.hostname(),
     nodeVersion: process.version,
     draining,
     drainingSince,
+    clockSkewMs,
+    relayLatencyMs,
     settings,
     clis: cliInfo,
     webhooks: webhooks.map(sanitizeWebhookForUi),
+    deliveries: getDeliveriesSnapshot(),
+    doctor: lastDoctorReport,
     activeCount,
     queuedCount: pendingQueue.length,
     runs: getRunsSnapshot(),
@@ -1731,6 +2292,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && p === "/api/deliveries") {
+      sendJson(res, 200, { ok: true, deliveries: getDeliveriesSnapshot() });
+      return;
+    }
+
+    if (req.method === "GET" && p === "/api/doctor") {
+      const report = await runSystemDoctor();
+      sendJson(res, 200, report);
+      return;
+    }
+
     if (req.method === "PUT" && p === "/api/settings") {
       const body = await readJsonBody(req);
       saveSettings(body);
@@ -1741,11 +2313,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && p === "/api/webhooks") {
       const body = await readJsonBody(req);
+      const bundle = typeof body.connectionBundle === "string"
+        ? parseConnectionBundle(body.connectionBundle)
+        : null;
       const name = String(body.name || "").trim() || "Managed Relay Agent";
-      const relayUrl = String(body.relayUrl || "").trim();
-      const relayToken = String(body.relayToken || "").trim();
-      const webhookId = String(body.webhookId || "").trim();
-      const webhookSecret = String(body.webhookSecret || "").trim();
+      const relayUrl = String(body.relayUrl || bundle?.relayUrl || "").trim();
+      const relayToken = String(body.relayToken || bundle?.relayToken || "").trim();
+      const webhookId = String(body.webhookId || bundle?.webhookId || "").trim();
+      const webhookSecret = String(body.webhookSecret || bundle?.webhookSecret || "").trim();
       const engine = ["codex", "claude", "agy"].includes(String(body.engine || "").toLowerCase())
         ? String(body.engine).toLowerCase()
         : "codex";
@@ -1769,9 +2344,9 @@ const server = http.createServer(async (req, res) => {
         relayToken,
         webhookId,
         webhookSecret,
-        agentId: String(body.agentId || "").trim(),
-        creatorId: String(body.creatorId || "").trim(),
-        mcpEndpoint: String(body.mcpEndpoint || settings.mcpEndpoint).trim(),
+        agentId: String(body.agentId || bundle?.agentId || "").trim(),
+        creatorId: String(body.creatorId || bundle?.creatorId || "").trim(),
+        mcpEndpoint: String(body.mcpEndpoint || bundle?.mcpEndpoint || settings.mcpEndpoint).trim(),
         createdAt: now,
         updatedAt: now,
       };
@@ -1794,7 +2369,22 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === "PUT") {
         const body = await readJsonBody(req);
+        const bundle = typeof body.connectionBundle === "string"
+          ? parseConnectionBundle(body.connectionBundle)
+          : null;
         const cur = webhooks[idx];
+        const nextRelayUrl = body.relayUrl !== undefined && String(body.relayUrl).trim()
+          ? String(body.relayUrl).trim()
+          : bundle?.relayUrl || cur.relayUrl;
+        const nextRelayToken = body.relayToken !== undefined && String(body.relayToken).trim()
+          ? String(body.relayToken).trim()
+          : bundle?.relayToken || cur.relayToken;
+        const nextWebhookId = body.webhookId !== undefined && String(body.webhookId).trim()
+          ? String(body.webhookId).trim()
+          : bundle?.webhookId || cur.webhookId;
+        const nextWebhookSecret = body.webhookSecret !== undefined && String(body.webhookSecret).trim()
+          ? String(body.webhookSecret).trim()
+          : bundle?.webhookSecret || cur.webhookSecret;
         const updated = {
           ...cur,
           name: body.name !== undefined ? String(body.name).trim() || cur.name : cur.name,
@@ -1803,23 +2393,15 @@ const server = http.createServer(async (req, res) => {
             ? String(body.engine).toLowerCase()
             : cur.engine,
           model: body.model !== undefined ? String(body.model).trim() : cur.model,
-          relayUrl: body.relayUrl !== undefined && String(body.relayUrl).trim()
-            ? String(body.relayUrl).trim()
-            : cur.relayUrl,
-          relayToken: body.relayToken !== undefined && String(body.relayToken).trim()
-            ? String(body.relayToken).trim()
-            : cur.relayToken,
-          webhookId: body.webhookId !== undefined && String(body.webhookId).trim()
-            ? String(body.webhookId).trim()
-            : cur.webhookId,
-          webhookSecret: body.webhookSecret !== undefined && String(body.webhookSecret).trim()
-            ? String(body.webhookSecret).trim()
-            : cur.webhookSecret,
-          agentId: body.agentId !== undefined ? String(body.agentId).trim() : cur.agentId,
-          creatorId: body.creatorId !== undefined ? String(body.creatorId).trim() : cur.creatorId,
+          relayUrl: nextRelayUrl,
+          relayToken: nextRelayToken,
+          webhookId: nextWebhookId,
+          webhookSecret: nextWebhookSecret,
+          agentId: body.agentId !== undefined ? String(body.agentId).trim() : (bundle?.agentId || cur.agentId),
+          creatorId: body.creatorId !== undefined ? String(body.creatorId).trim() : (bundle?.creatorId || cur.creatorId),
           mcpEndpoint: body.mcpEndpoint !== undefined && String(body.mcpEndpoint).trim()
             ? String(body.mcpEndpoint).trim()
-            : cur.mcpEndpoint,
+            : (bundle?.mcpEndpoint || cur.mcpEndpoint),
           updatedAt: new Date().toISOString(),
         };
         webhooks[idx] = updated;

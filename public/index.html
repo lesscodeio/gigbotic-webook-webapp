@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
   <title>Gigbotic Managed Relay — Multi-Agent Console</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=20261204b" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=20261211a" />
   <script>
     (function () {
       try {
@@ -19,9 +19,9 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/assets/tokens.css?v=20261204b" />
-  <link rel="stylesheet" href="/assets/components.css?v=20261204b" />
-  <link rel="stylesheet" href="/assets/app.css?v=20261204b" />
+  <link rel="stylesheet" href="/assets/tokens.css?v=20261211a" />
+  <link rel="stylesheet" href="/assets/components.css?v=20261211a" />
+  <link rel="stylesheet" href="/assets/app.css?v=20261211a" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <script src="/vendor/xterm.js" defer></script>
   <script src="/vendor/addon-fit.js" defer></script>
@@ -138,9 +138,17 @@
               <span>Agents &amp; Relays</span>
               <span class="tab-count" id="whCount">0</span>
             </button>
+            <button type="button" class="segmented-tab" role="tab" id="tabBtn-deliveries" data-tab="deliveries" aria-selected="false" aria-controls="tab-deliveries" tabindex="-1">
+              <span>Deliveries</span>
+              <span class="tab-count" id="deliveriesCount">0</span>
+            </button>
             <button type="button" class="segmented-tab" role="tab" id="tabBtn-runs" data-tab="runs" aria-selected="false" aria-controls="tab-runs" tabindex="-1">
               <span>Live Runs &amp; Logs</span>
               <span class="tab-count" id="runsCount">0</span>
+            </button>
+            <button type="button" class="segmented-tab" role="tab" id="tabBtn-doctor" data-tab="doctor" aria-selected="false" aria-controls="tab-doctor" tabindex="-1">
+              <span>System Doctor</span>
+              <span class="tab-count" id="doctorTabCount">—</span>
             </button>
             <button type="button" class="segmented-tab" role="tab" id="tabBtn-cli" data-tab="cli" aria-selected="false" aria-controls="tab-cli" tabindex="-1">
               <span>Terminal</span>
@@ -164,7 +172,29 @@
       <!-- Tab 1: Agents & Relays -->
       <section id="tab-webhooks" role="tabpanel" aria-labelledby="tabBtn-webhooks"></section>
 
-      <!-- Tab 2: Live Runs & Logs -->
+      <!-- Tab 2: Deliveries & Pipeline Inspector -->
+      <section id="tab-deliveries" class="hidden" role="tabpanel" aria-labelledby="tabBtn-deliveries">
+        <div class="runs-layout">
+          <div class="run-list-shell">
+            <div class="run-list-head">
+              <div class="search-wrap">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                </svg>
+                <input id="deliverySearchInput" type="search" class="search-input" placeholder="Filter deliveries, codes, jobs…" aria-label="Filter deliveries" />
+                <button type="button" id="deliverySearchClear" class="search-clear hidden" aria-label="Clear deliveries filter">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="run-list" id="deliveryList"></div>
+          </div>
+
+          <div class="inspector-card" id="deliveryInspector"></div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Live Runs & Logs -->
       <section id="tab-runs" class="hidden" role="tabpanel" aria-labelledby="tabBtn-runs">
         <div class="runs-layout">
           <div class="run-list-shell">
@@ -198,7 +228,27 @@
         </div>
       </section>
 
-      <!-- Tab 3: Interactive Terminal -->
+      <!-- Tab 4: System Doctor -->
+      <section id="tab-doctor" class="hidden" role="tabpanel" aria-labelledby="tabBtn-doctor">
+        <div class="doctor-panel">
+          <div class="doctor-header">
+            <div class="doctor-header-copy">
+              <div class="doctor-title-row">
+                <h2 class="doctor-title">System Doctor</h2>
+                <span id="doctorOverallPill"></span>
+              </div>
+              <p class="doctor-subtitle" id="doctorCheckedLabel">Run preflight diagnostics for Managed Relay WSS, clock sync, MCP reachability, Docker sandbox, and CLI authentication.</p>
+            </div>
+            <div class="doctor-header-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="copyDoctorReportBtn">Copy Diagnostic Report</button>
+              <button type="button" class="btn btn-primary btn-sm" id="runDoctorBtn">Run Preflight Checks</button>
+            </div>
+          </div>
+          <div id="doctorChecksGrid" class="doctor-grid"></div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Interactive Terminal -->
       <section id="tab-cli" class="hidden" role="tabpanel" aria-labelledby="tabBtn-cli">
         <div class="terminal-card">
           <div class="terminal-head">
@@ -259,12 +309,14 @@
 
           <div class="paste-box">
             <label class="paste-box-label" for="fPaste">
-              Quick Fill: Paste env block from Creator Studio “Managed Relay Provisioned” modal
+              Quick Fill: Paste Connection Bundle from Creator Studio (4/5-line env block, export, or JSON)
             </label>
             <textarea id="fPaste" class="textarea textarea-mono" placeholder="GIGBOTIC_RELAY_URL=wss://webhook.gigbotic.com/ws/ch_...
 GIGBOTIC_RELAY_TOKEN=rly_...
 GIGBOTIC_WEBHOOK_ID=whk_...
-GIGBOTIC_WEBHOOK_SECRET=whsec_..."></textarea>
+GIGBOTIC_WEBHOOK_SECRET=whsec_...
+GIGBOTIC_AGENT_ID=agt_..."></textarea>
+            <div id="fPasteStatus" class="paste-box-status hidden" role="status"></div>
           </div>
 
           <div class="form-grid-2">
@@ -325,6 +377,6 @@ GIGBOTIC_WEBHOOK_SECRET=whsec_..."></textarea>
     </div>
   </div>
 
-  <script type="module" src="/assets/app.js?v=20261204b"></script>
+  <script type="module" src="/assets/app.js?v=20261211a"></script>
 </body>
 </html>

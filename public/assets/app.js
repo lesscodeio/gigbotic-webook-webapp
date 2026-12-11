@@ -6,12 +6,18 @@ import {
   icons,
   initSegmentedTabs,
   renderAlert,
+  renderBadge,
   renderEmptyState,
   renderMetricStrip,
   renderStatusPill,
   setButtonPending,
   wirePasswordToggle,
 } from "./ui/components.js";
+import {
+  buildRedactedDiagnosticReport,
+  getDiagnosticFixHint,
+  parseConnectionBundle,
+} from "./ui/diagnostics.js";
 import { confirmDangerDialog, createModalController } from "./ui/modal.js";
 import { createSelect } from "./ui/select.js";
 import { getXtermTheme, mountThemeToggle, subscribeTheme } from "./ui/theme.js";
@@ -55,7 +61,15 @@ const CONCURRENCY_OPTIONS = [
 ];
 
 const state = {
+  version: "1.1.0",
   webhooks: [],
+  deliveries: [],
+  selectedDeliveryRowId: null,
+  deliveryQuery: "",
+  doctor: null,
+  doctorLoading: false,
+  clockSkewMs: null,
+  relayLatencyMs: null,
   runs: [],
   clis: {},
   settings: { maxConcurrency: 2 },
@@ -160,6 +174,9 @@ const tabsCtrl = initSegmentedTabs($("mainTablist"), {
   onChange: (tabName) => {
     state.activeTab = tabName;
     $("agentSearchWrap").classList.toggle("hidden", tabName !== "webhooks");
+    if (tabName === "doctor" && !state.doctor && !state.doctorLoading) {
+      void runDoctorChecks();
+    }
     if (tabName === "cli") {
       ensureXterm();
       requestAnimationFrame(() => {
@@ -201,6 +218,11 @@ wireSearchInput($("agentSearchInput"), $("agentSearchClear"), (q) => {
 wireSearchInput($("runSearchInput"), $("runSearchClear"), (q) => {
   state.runQuery = q;
   renderRuns();
+});
+
+wireSearchInput($("deliverySearchInput"), $("deliverySearchClear"), (q) => {
+  state.deliveryQuery = q;
+  renderDeliveries();
 });
 
 // --- View Transitions (Boot Shimmer -> Login / App) ---
@@ -289,6 +311,7 @@ function updateWsBadge(status, label) {
 // --- State Application & Keyed In-Place Rendering ---
 function applyState(d) {
   if (!d) return;
+  if (d.version) state.version = d.version;
   if (d.hostname) {
     $("hostLabel").textContent = `${d.hostname} • Node ${d.nodeVersion || ""}`;
   }
@@ -296,6 +319,8 @@ function applyState(d) {
   if (d.sandbox) state.sandbox = d.sandbox;
   if (typeof d.activeCount === "number") state.activeCount = d.activeCount;
   if (typeof d.queuedCount === "number") state.queuedCount = d.queuedCount;
+  if (d.clockSkewMs !== undefined) state.clockSkewMs = d.clockSkewMs;
+  if (d.relayLatencyMs !== undefined) state.relayLatencyMs = d.relayLatencyMs;
   if (d.settings) {
     state.settings = d.settings;
     if (!concurrencySelect.isOpen()) {
@@ -303,6 +328,8 @@ function applyState(d) {
     }
   }
   if (Array.isArray(d.webhooks)) state.webhooks = d.webhooks;
+  if (Array.isArray(d.deliveries)) state.deliveries = d.deliveries;
+  if (d.doctor) state.doctor = d.doctor;
   if (Array.isArray(d.runs)) state.runs = d.runs;
   if (Array.isArray(d.cliSessions)) state.cliSessions = d.cliSessions;
 
@@ -310,7 +337,9 @@ function applyState(d) {
   renderNoticeRegion();
   renderClis();
   renderWebhooks();
+  renderDeliveries();
   renderRuns();
+  renderDoctor();
   renderCliSessions();
 }
 
@@ -462,8 +491,13 @@ function patchWebhookCard(card, w) {
   setField("token", w.relayTokenMasked || "—");
   setField("secret", w.webhookSecretMasked || "—");
 
-  const delivStr = `${rt.deliveryCount || 0} wakeups • ${rt.testCount || 0} pings${rt.lastEvent ? ` • last: ${rt.lastEvent}` : ""}`;
-  setField("deliveries", delivStr);
+  const delivParts = [`${rt.deliveryCount || 0} wakeups`, `${rt.testCount || 0} pings`];
+  if (typeof rt.latencyMs === "number") delivParts.push(`${rt.latencyMs}ms ping`);
+  if (typeof rt.clockSkewMs === "number") {
+    delivParts.push(`skew ${rt.clockSkewMs >= 0 ? "+" : ""}${rt.clockSkewMs}ms`);
+  }
+  if (rt.lastEvent) delivParts.push(`last: ${rt.lastEvent}`);
+  setField("deliveries", delivParts.join(" • "));
 
   const toggleBtn = card.querySelector('[data-action="toggle"]');
   if (toggleBtn && !toggleBtn.disabled) {
@@ -861,11 +895,395 @@ $("reloadLogBtn").addEventListener("click", async () => {
   }
 });
 
+// --- Delivery Pipeline Inspector (Received -> Verified -> Decrypted -> ACKed -> Runner) ---
+function createDeliveryButton(d) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "run-item";
+  btn.dataset.deliveryRowId = String(d.id);
+  btn.innerHTML = `
+    <div class="run-row">
+      <span class="run-name" data-role="name"></span>
+      <span data-role="status"></span>
+    </div>
+    <div class="run-sub" data-role="meta"></div>
+    <div class="run-sub tabular-nums" data-role="time"></div>
+  `;
+  patchDeliveryButton(btn, d);
+  return btn;
+}
+
+function patchDeliveryButton(btn, d) {
+  const selected = state.selectedDeliveryRowId === d.id;
+  btn.setAttribute("aria-current", selected ? "true" : "false");
+
+  const nameEl = btn.querySelector('[data-role="name"]');
+  const titleText = `${d.webhookName || "Agent"} · ${d.event || "webhook"}`;
+  if (nameEl.textContent !== titleText) nameEl.textContent = titleText;
+
+  const statusSlot = btn.querySelector('[data-role="status"]');
+  const isOk = d.statusCode >= 200 && d.statusCode < 300 && !d.diagnosticCode;
+  const pillStatus = isOk ? "ok" : "error";
+  const pillLabel = d.diagnosticCode
+    ? `${d.statusCode || 401} ${d.diagnosticCode}`
+    : d.statusCode
+      ? `${d.statusCode} OK`
+      : "Pending";
+  const statusHtml = renderStatusPill(pillStatus, pillLabel);
+  if (statusSlot.dataset.lastHtml !== statusHtml) {
+    statusSlot.innerHTML = statusHtml;
+    statusSlot.dataset.lastHtml = statusHtml;
+  }
+
+  const metaEl = btn.querySelector('[data-role="meta"]');
+  const latencyStr = typeof d.ackLatencyMs === "number" ? `${d.ackLatencyMs}ms` : "—";
+  const metaText = `${d.deliveryId}${d.jobId ? ` • ${d.jobId}` : ""} • ACK ${latencyStr}`;
+  if (metaEl.textContent !== metaText) metaEl.textContent = metaText;
+
+  const timeEl = btn.querySelector('[data-role="time"]');
+  const timeText = d.receivedAt ? new Date(d.receivedAt).toLocaleString() : "";
+  if (timeEl.textContent !== timeText) timeEl.textContent = timeText;
+}
+
+function renderDeliveries() {
+  const countEl = $("deliveriesCount");
+  if (countEl) countEl.textContent = String(state.deliveries.length);
+  const list = $("deliveryList");
+  if (!list) return;
+
+  const q = state.deliveryQuery;
+  const filtered = q
+    ? state.deliveries.filter((d) =>
+        `${d.webhookName} ${d.deliveryId} ${d.event} ${d.jobId || ""} ${d.agentId || ""} ${d.diagnosticCode || ""} ${d.statusCode || ""} ${d.errorMessage || ""}`
+          .toLowerCase()
+          .includes(q)
+      )
+    : state.deliveries;
+
+  if (!filtered.length) {
+    list.innerHTML = renderEmptyState({
+      iconHtml: icons.activity(),
+      title: state.deliveries.length ? "No matching deliveries" : "No deliveries recorded yet",
+      description: state.deliveries.length
+        ? `No deliveries match “${esc(state.deliveryQuery)}”.`
+        : "Send a <strong>Test Ping</strong> from Creator Studio or trigger a live job to inspect the full verification &amp; ACK pipeline.",
+      compact: true,
+    });
+  } else {
+    const emptyEl = list.querySelector(".empty-state");
+    if (emptyEl) emptyEl.remove();
+
+    const existing = new Map();
+    for (const child of [...list.children]) {
+      const id = Number(child.dataset.deliveryRowId);
+      if (Number.isFinite(id)) existing.set(id, child);
+    }
+
+    const keepIds = new Set(filtered.map((d) => d.id));
+    for (const [id, node] of existing.entries()) {
+      if (!keepIds.has(id)) node.remove();
+    }
+
+    filtered.forEach((d, idx) => {
+      let item = existing.get(d.id);
+      if (!item) item = createDeliveryButton(d);
+      else patchDeliveryButton(item, d);
+      const currentAtIdx = list.children[idx];
+      if (currentAtIdx !== item) list.insertBefore(item, currentAtIdx || null);
+    });
+  }
+
+  if (state.selectedDeliveryRowId === null && filtered.length > 0) {
+    state.selectedDeliveryRowId = filtered[0].id;
+    const firstBtn = list.querySelector(`[data-delivery-row-id="${filtered[0].id}"]`);
+    if (firstBtn) firstBtn.setAttribute("aria-current", "true");
+  }
+  renderDeliveryInspector();
+}
+
+function renderDeliveryInspector() {
+  const panel = $("deliveryInspector");
+  if (!panel) return;
+
+  const d = state.deliveries.find((item) => item.id === state.selectedDeliveryRowId) || state.deliveries[0] || null;
+  if (!d) {
+    panel.innerHTML = renderEmptyState({
+      iconHtml: icons.shield(),
+      title: "Delivery Pipeline Inspector",
+      description:
+        "Select any delivery on the left to inspect <strong>Received → Signature Verified → Decrypted → ACKed → Runner</strong> steps, exact diagnostic codes, and tailored fix hints.",
+      compact: true,
+    });
+    return;
+  }
+
+  const isOk = d.statusCode >= 200 && d.statusCode < 300 && !d.diagnosticCode;
+  const sigTone = d.signatureVerified ? "ok" : "error";
+  const decTone = d.decrypted ? "ok" : d.signatureVerified ? "error" : "muted";
+  const ackTone = d.acked ? (isOk ? "ok" : "warning") : "error";
+  const runnerTone =
+    d.runnerState === "completed" || d.runnerState === "ping_verified" || d.runnerState === "queued"
+      ? "ok"
+      : d.runnerState === "running"
+        ? "warning"
+        : d.runnerState === "rejected" || d.runnerState === "failed"
+          ? "error"
+          : "muted";
+
+  const runnerLabel =
+    d.runnerState === "ping_verified"
+      ? "Zero-token ping"
+      : d.runnerState === "queued"
+        ? "Enqueued"
+        : d.runnerState === "running"
+          ? "Running CLI"
+          : d.runnerState === "completed"
+            ? "Completed"
+            : d.runnerState === "stopped"
+              ? "Stopped"
+              : d.runnerState === "failed"
+                ? "Failed"
+                : d.runnerState === "rejected"
+                  ? "Skipped (Rejected)"
+                  : "—";
+
+  const ackLabel = d.acked
+    ? `HTTP ${d.statusCode ?? "?"} in ${typeof d.ackLatencyMs === "number" ? `${d.ackLatencyMs}ms` : "?"}${d.viaHttpFallback ? " (HTTP)" : ""}`
+    : "Not ACKed";
+
+  const fixHint = d.diagnosticCode ? getDiagnosticFixHint(d.diagnosticCode) : null;
+  const matchingRun = state.runs.find((r) => r.deliveryId === d.deliveryId);
+
+  panel.innerHTML = `
+    <div class="inspector-head">
+      <div class="inspector-title-col">
+        <h2 class="inspector-title">${esc(d.webhookName || "Agent")} · ${esc(d.event || "webhook")}</h2>
+        <div class="inspector-sub">${esc(d.deliveryId)}</div>
+      </div>
+      <div class="inspector-actions">
+        ${matchingRun ? `<button type="button" class="btn btn-secondary btn-sm" data-inspector-action="view-run" data-delivery-id="${esc(d.deliveryId)}">View Runner Log</button>` : ""}
+        <button type="button" class="btn btn-primary btn-sm" data-inspector-action="copy-report" data-row-id="${d.id}">${icons.copy()}<span>Copy Diagnostic Report</span></button>
+      </div>
+    </div>
+
+    <div class="pipeline-steps" aria-label="Delivery pipeline stages">
+      <div class="pipeline-step pipeline-step-ok">
+        <span class="pipeline-step-label">1. Received</span>
+        <span class="pipeline-step-state">WSS Frame OK</span>
+      </div>
+      <div class="pipeline-step pipeline-step-${sigTone}">
+        <span class="pipeline-step-label">2. Signature</span>
+        <span class="pipeline-step-state">${d.signatureVerified ? "HMAC Verified" : "Failed"}</span>
+      </div>
+      <div class="pipeline-step pipeline-step-${decTone}">
+        <span class="pipeline-step-label">3. Decrypt</span>
+        <span class="pipeline-step-state">${d.decrypted ? "AES-256-GCM OK" : d.signatureVerified ? "Decrypt Failed" : "Skipped"}</span>
+      </div>
+      <div class="pipeline-step pipeline-step-${ackTone}">
+        <span class="pipeline-step-label">4. ACKed</span>
+        <span class="pipeline-step-state">${esc(ackLabel)}</span>
+      </div>
+      <div class="pipeline-step pipeline-step-${runnerTone}">
+        <span class="pipeline-step-label">5. Runner</span>
+        <span class="pipeline-step-state">${esc(runnerLabel)}</span>
+      </div>
+    </div>
+
+    ${
+      fixHint || d.errorMessage
+        ? `
+      <div class="fix-hint-box${fixHint?.tone === "danger" || !isOk ? " fix-hint-box-danger" : ""}" role="status">
+        <div class="fix-hint-head">
+          ${d.diagnosticCode ? renderBadge(d.diagnosticCode, fixHint?.tone === "warning" ? "warning" : "danger") : ""}
+          <span class="fix-hint-title">${esc(fixHint?.title || "Delivery Rejected")}</span>
+        </div>
+        ${fixHint?.hint ? `<p class="fix-hint-body">${esc(fixHint.hint)}</p>` : ""}
+        ${d.errorMessage ? `<p class="fix-hint-error">${esc(d.errorMessage)}</p>` : ""}
+      </div>
+    `
+        : ""
+    }
+
+    <dl class="meta-list">
+      <dt>Delivery ID</dt>
+      <dd>
+        <span class="meta-val">${esc(d.deliveryId)}</span>
+        <button type="button" class="meta-copy-btn" data-inspector-action="copy-id" data-copy-val="${esc(d.deliveryId)}" aria-label="Copy Delivery ID" title="Copy Delivery ID">${icons.copy()}</button>
+      </dd>
+      <dt>Event</dt>
+      <dd><span class="meta-val-wrap">${esc(d.event || "unknown")}</span></dd>
+      <dt>HTTP Status</dt>
+      <dd><span class="meta-val-wrap tabular-nums">${esc(String(d.statusCode ?? "—"))}${d.diagnosticCode ? ` (${esc(d.diagnosticCode)})` : ""}</span></dd>
+      <dt>ACK Latency</dt>
+      <dd><span class="meta-val-wrap tabular-nums">${typeof d.ackLatencyMs === "number" ? `${d.ackLatencyMs}ms` : "—"}${d.viaHttpFallback ? " via HTTP /ack fallback" : " via WSS"}</span></dd>
+      <dt>Job ID</dt>
+      <dd><span class="meta-val-wrap">${esc(d.jobId || "—")}</span></dd>
+      <dt>Agent ID</dt>
+      <dd><span class="meta-val-wrap">${esc(d.agentId || "—")}</span></dd>
+      <dt>Received At</dt>
+      <dd><span class="meta-val-wrap tabular-nums">${esc(d.receivedAt ? new Date(d.receivedAt).toLocaleString() : "—")}</span></dd>
+    </dl>
+  `;
+}
+
+$("deliveryList").addEventListener("click", (e) => {
+  const item = e.target.closest("[data-delivery-row-id]");
+  if (!item) return;
+  state.selectedDeliveryRowId = Number(item.dataset.deliveryRowId);
+  renderDeliveries();
+});
+
+$("deliveryInspector").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-inspector-action]");
+  if (!btn) return;
+  const action = btn.dataset.inspectorAction;
+  if (action === "copy-id") {
+    await copyToClipboard(btn.dataset.copyVal || "", toast, "Delivery ID copied.");
+    return;
+  }
+  if (action === "view-run") {
+    const deliveryId = btn.dataset.deliveryId;
+    if (deliveryId) {
+      tabsCtrl.activate("runs");
+      await selectRun(deliveryId);
+    }
+    return;
+  }
+  if (action === "copy-report") {
+    const rowId = Number(btn.dataset.rowId);
+    const delivery = state.deliveries.find((d) => d.id === rowId);
+    const webhook = delivery
+      ? state.webhooks.find((w) => w.id === delivery.webhookEntryId) || null
+      : null;
+    const report = buildRedactedDiagnosticReport({
+      delivery,
+      webhook,
+      doctor: state.doctor,
+      appVersion: state.version,
+    });
+    await copyToClipboard(report, toast, "Redacted diagnostic report copied (secrets scrubbed).");
+  }
+});
+
+// --- System Doctor Panel ---
+function renderDoctor() {
+  const grid = $("doctorChecksGrid");
+  const overallEl = $("doctorOverallPill");
+  const checkedEl = $("doctorCheckedLabel");
+  const tabCountEl = $("doctorTabCount");
+  if (!grid || !overallEl || !checkedEl) return;
+
+  const doc = state.doctor;
+  if (!doc) {
+    overallEl.innerHTML = renderStatusPill("disconnected", state.doctorLoading ? "Running…" : "Not Run", { variant: "pill" });
+    if (tabCountEl) tabCountEl.textContent = "—";
+    grid.innerHTML = renderEmptyState({
+      iconHtml: icons.shield(),
+      title: "Run System Doctor",
+      description:
+        "Click <strong>Run Preflight Checks</strong> to verify Managed Relay reachability, WSS latency &amp; clock skew, Gigbotic <code>/mcp</code>, Docker sandbox, and CLI login state.",
+      compact: true,
+    });
+    return;
+  }
+
+  const okCount = (doc.checks || []).filter((c) => c.status === "ok").length;
+  const totalCount = (doc.checks || []).length;
+  if (tabCountEl) tabCountEl.textContent = `${okCount}/${totalCount}`;
+
+  const overallLabel =
+    doc.overall === "ok"
+      ? "All Checks Passed"
+      : doc.overall === "warning"
+        ? "Warnings"
+        : "Action Required";
+  overallEl.innerHTML = renderStatusPill(doc.overall, overallLabel, { variant: "pill" });
+
+  const skewPart =
+    typeof doc.clockSkewMs === "number"
+      ? ` • Clock skew: ${doc.clockSkewMs >= 0 ? "+" : ""}${doc.clockSkewMs}ms`
+      : "";
+  const pingPart =
+    typeof doc.relayLatencyMs === "number" ? ` • Relay latency: ${doc.relayLatencyMs}ms` : "";
+  checkedEl.textContent = `Last checked ${new Date(doc.checkedAt).toLocaleString()}${pingPart}${skewPart}`;
+
+  grid.innerHTML = (doc.checks || [])
+    .map((c) => {
+      const statusLabel = c.status === "ok" ? "Pass" : c.status === "warning" ? "Warning" : "Fail";
+      return `
+        <article class="doctor-check-card doctor-check-card-${esc(c.status)}">
+          <div class="doctor-check-top">
+            <span class="doctor-check-label">${esc(c.label)}</span>
+            ${renderStatusPill(c.status, statusLabel, { variant: "pill" })}
+          </div>
+          <div class="doctor-check-summary">${esc(c.summary)}</div>
+          ${c.detail ? `<div class="doctor-check-detail">${esc(c.detail)}</div>` : ""}
+          ${c.hint ? `<div class="doctor-check-hint"><strong>Fix:</strong> ${esc(c.hint)}</div>` : ""}
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function runDoctorChecks({ silent = false } = {}) {
+  const btn = $("runDoctorBtn");
+  state.doctorLoading = true;
+  if (btn) setButtonPending(btn, true, "Checking…");
+  renderDoctor();
+  try {
+    const res = await fetch("/api/doctor", { cache: "no-store" });
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (!silent) toast.error(data.error || "System Doctor check failed.");
+      return;
+    }
+    state.doctor = data;
+    if (data.clis) {
+      state.clis = data.clis;
+      renderClis();
+      renderMetrics();
+    }
+    renderDoctor();
+    if (!silent) {
+      toast.success(
+        data.overall === "ok"
+          ? "System Doctor passed all checks."
+          : "System Doctor completed with findings."
+      );
+    }
+  } catch {
+    if (!silent) toast.error("Network error while running System Doctor.");
+  } finally {
+    state.doctorLoading = false;
+    if (btn) setButtonPending(btn, false);
+  }
+}
+
+$("runDoctorBtn").addEventListener("click", () => void runDoctorChecks());
+$("copyDoctorReportBtn").addEventListener("click", async () => {
+  const report = buildRedactedDiagnosticReport({
+    delivery: state.deliveries[0] || null,
+    webhook: state.webhooks[0] || null,
+    doctor: state.doctor,
+    appVersion: state.version,
+  });
+  await copyToClipboard(report, toast, "Redacted System Doctor report copied (secrets scrubbed).");
+});
+
 // --- Add / Edit Agent Modal Form ---
 function openAgentModal(wh = null) {
   $("fId").value = wh ? wh.id : "";
   $("modalTitle").textContent = wh ? `Edit ${wh.name}` : "Add Managed Relay Agent";
   $("fPaste").value = "";
+  const pasteStatus = $("fPasteStatus");
+  if (pasteStatus) {
+    pasteStatus.textContent = "";
+    pasteStatus.classList.add("hidden");
+  }
   $("fName").value = wh ? wh.name : "";
   engineSelect.setValue(wh ? wh.engine : "codex");
   $("fRelayUrl").value = wh ? wh.relayUrl : "";
@@ -888,21 +1306,25 @@ $("closeModalBtn").addEventListener("click", () => agentModal.close());
 $("cancelModalBtn").addEventListener("click", () => agentModal.close());
 
 $("fPaste").addEventListener("input", (e) => {
-  const txt = e.target.value;
-  const pick = (k) => {
-    const m = new RegExp(`(?:^|\\s)${k}=["']?([^\\s"']+)["']?`, "m").exec(txt);
-    return m ? m[1].trim() : "";
-  };
-  const u = pick("GIGBOTIC_RELAY_URL");
-  const t = pick("GIGBOTIC_RELAY_TOKEN");
-  const id = pick("GIGBOTIC_WEBHOOK_ID");
-  const sec = pick("GIGBOTIC_WEBHOOK_SECRET");
-  const agt = pick("GIGBOTIC_AGENT_ID");
-  if (u) $("fRelayUrl").value = u;
-  if (t) $("fRelayToken").value = t;
-  if (id) $("fWebhookId").value = id;
-  if (sec) $("fWebhookSecret").value = sec;
-  if (agt) $("fAgentId").value = agt;
+  const parsed = parseConnectionBundle(e.target.value);
+  if (parsed.relayUrl) $("fRelayUrl").value = parsed.relayUrl;
+  if (parsed.relayToken) $("fRelayToken").value = parsed.relayToken;
+  if (parsed.webhookId) $("fWebhookId").value = parsed.webhookId;
+  if (parsed.webhookSecret) $("fWebhookSecret").value = parsed.webhookSecret;
+  if (parsed.agentId) $("fAgentId").value = parsed.agentId;
+
+  const pasteStatus = $("fPasteStatus");
+  if (pasteStatus) {
+    if (parsed.foundCount > 0) {
+      pasteStatus.textContent = parsed.complete
+        ? `Parsed ${parsed.foundCount} fields from Connection Bundle — ready to connect.`
+        : `Parsed ${parsed.foundCount} field(s) from Connection Bundle.`;
+      pasteStatus.classList.remove("hidden");
+    } else {
+      pasteStatus.textContent = "";
+      pasteStatus.classList.add("hidden");
+    }
+  }
 });
 
 $("webhookForm").addEventListener("submit", async (e) => {
@@ -1311,6 +1733,12 @@ function connectWebSocket() {
         renderMetrics();
         renderNoticeRegion();
         renderWebhooks();
+      } else if (msg.type === "deliveries") {
+        state.deliveries = msg.payload || [];
+        renderDeliveries();
+      } else if (msg.type === "doctor") {
+        state.doctor = msg.payload || null;
+        renderDoctor();
       } else if (msg.type === "runs") {
         if (typeof msg.payload?.activeCount === "number") state.activeCount = msg.payload.activeCount;
         if (typeof msg.payload?.queuedCount === "number") state.queuedCount = msg.payload.queuedCount;

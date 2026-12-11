@@ -10,6 +10,9 @@
  *   Content-Type headers to your local webhook receiver (never holds whsec_...).
  * - Sends explicit RFC 6455 masked ack and delivery_result frames so Creator
  *   Studio reports exact downstream 2xx/401/502 outcomes.
+ * - Includes 20s heartbeat + 35s silence watchdog, serverTimeMs/clockSkewMs
+ *   tracking, <=25s forward timeout clamping (under relay's 30s lease), and
+ *   authenticated HTTP POST /ack/:channelId fallback on mid-flight WS close.
  *
  * Usage:
  *   GIGBOTIC_RELAY_URL=wss://webhook.gigbotic.com/ws/ch_... \
@@ -24,7 +27,10 @@ import { pathToFileURL } from "node:url";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const DEFAULT_FORWARD_URL = "http://127.0.0.1:3080/webhooks/gigbotic";
-const DEFAULT_FORWARD_TIMEOUT_MS = 8_000;
+export const DEFAULT_FORWARD_TIMEOUT_MS = 8_000;
+export const MAX_SAFE_FORWARD_TIMEOUT_MS = 25_000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+export const DEFAULT_SILENCE_TIMEOUT_MS = 35_000;
 const DEFAULT_MAX_CONCURRENCY = 8;
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
@@ -93,7 +99,23 @@ export function validateRelayUrl(rawUrl) {
   return parsed;
 }
 
-export function parseBridgeConfig(argvOrEnv = process.argv.slice(2), envArg = process.env) {
+export function clampForwardTimeoutMs(rawTimeout, onWarn = null) {
+  const parsed = Number(rawTimeout);
+  if (!Number.isInteger(parsed) || parsed < 100) {
+    throw new Error(
+      `Forward timeout (--timeout-ms / GIGBOTIC_FORWARD_TIMEOUT_MS) must be an integer >= 100 (recommended <= ${MAX_SAFE_FORWARD_TIMEOUT_MS}ms).`
+    );
+  }
+  if (parsed > MAX_SAFE_FORWARD_TIMEOUT_MS) {
+    const warning = `Forward timeout (${parsed}ms) exceeds safe limit ${MAX_SAFE_FORWARD_TIMEOUT_MS}ms under the relay's 30s ACK lease; clamping to ${MAX_SAFE_FORWARD_TIMEOUT_MS}ms.`;
+    if (typeof onWarn === "function") onWarn(warning);
+    else console.warn(`[gigbotic-relay-bridge] ${warning}`);
+    return { timeoutMs: MAX_SAFE_FORWARD_TIMEOUT_MS, clamped: true, warning };
+  }
+  return { timeoutMs: parsed, clamped: false, warning: null };
+}
+
+export function parseBridgeConfig(argvOrEnv = process.argv.slice(2), envArg = process.env, options = {}) {
   let argv = [];
   let env = envArg;
   if (Array.isArray(argvOrEnv)) {
@@ -136,19 +158,29 @@ export function parseBridgeConfig(argvOrEnv = process.argv.slice(2), envArg = pr
     cli.forwardUrl ?? env?.GIGBOTIC_FORWARD_URL ?? DEFAULT_FORWARD_URL
   ).toString();
 
-  const rawTimeout = cli.timeoutMs ?? env?.GIGBOTIC_FORWARD_TIMEOUT_MS ?? String(DEFAULT_FORWARD_TIMEOUT_MS);
-  const timeoutMs = Number(rawTimeout);
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000) {
-    throw new Error("Forward timeout (--timeout-ms / GIGBOTIC_FORWARD_TIMEOUT_MS) must be an integer between 100 and 120000.");
-  }
+  const rawTimeout =
+    cli.timeoutMs ?? env?.GIGBOTIC_FORWARD_TIMEOUT_MS ?? String(DEFAULT_FORWARD_TIMEOUT_MS);
+  const { timeoutMs, clamped: timeoutClamped, warning: timeoutWarning } = clampForwardTimeoutMs(
+    rawTimeout,
+    options.onWarn
+  );
 
-  const rawConcurrency = cli.maxConcurrency ?? env?.GIGBOTIC_MAX_CONCURRENCY ?? String(DEFAULT_MAX_CONCURRENCY);
+  const rawConcurrency =
+    cli.maxConcurrency ?? env?.GIGBOTIC_MAX_CONCURRENCY ?? String(DEFAULT_MAX_CONCURRENCY);
   const maxConcurrency = Number(rawConcurrency);
   if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 64) {
     throw new Error("Max concurrency must be an integer between 1 and 64.");
   }
 
-  return { relayUrl, relayToken, forwardUrl, timeoutMs, maxConcurrency };
+  return {
+    relayUrl,
+    relayToken,
+    forwardUrl,
+    timeoutMs,
+    timeoutClamped,
+    timeoutWarning,
+    maxConcurrency,
+  };
 }
 
 function filterForwardedHeaders(inputHeaders) {
@@ -175,24 +207,37 @@ function filterForwardedHeaders(inputHeaders) {
   return headers;
 }
 
-async function readSafeErrorSummary(response) {
+async function readSafeErrorDetails(response) {
+  const fallback = {
+    code: "DOWNSTREAM_REJECTED",
+    message: `Downstream receiver returned HTTP ${response.status}.`,
+  };
   try {
     const text = (await response.text()).slice(0, 512).trim();
-    if (!text) return `Downstream receiver returned HTTP ${response.status}.`;
+    if (!text) return fallback;
     try {
       const parsed = JSON.parse(text);
-      if (parsed && typeof parsed.error === "string" && parsed.error.trim()) {
-        return parsed.error.trim().slice(0, 200);
-      }
-      if (parsed && typeof parsed.message === "string" && parsed.message.trim()) {
-        return parsed.message.trim().slice(0, 200);
+      if (parsed && typeof parsed === "object") {
+        let code = "DOWNSTREAM_REJECTED";
+        if (typeof parsed.code === "string" && /^[A-Z][A-Z0-9_]+$/.test(parsed.code)) {
+          code = parsed.code;
+        } else if (typeof parsed.error === "string" && /^[A-Z][A-Z0-9_]+$/.test(parsed.error)) {
+          code = parsed.error;
+        }
+        const message =
+          typeof parsed.message === "string" && parsed.message.trim()
+            ? parsed.message.trim().slice(0, 240)
+            : typeof parsed.error === "string" && parsed.error.trim()
+              ? parsed.error.trim().slice(0, 240)
+              : fallback.message;
+        return { code, message };
       }
     } catch {
       // Plain text error body
     }
-    return `Downstream receiver returned HTTP ${response.status}.`;
+    return fallback;
   } catch {
-    return `Downstream receiver returned HTTP ${response.status}.`;
+    return fallback;
   }
 }
 
@@ -204,6 +249,10 @@ export async function forwardRawEnvelope({
 }) {
   const destination = validateForwardUrl(
     forwardUrl instanceof URL ? forwardUrl.toString() : forwardUrl
+  );
+  const effectiveTimeoutMs = Math.min(
+    MAX_SAFE_FORWARD_TIMEOUT_MS,
+    Math.max(100, Number(timeoutMs) || DEFAULT_FORWARD_TIMEOUT_MS)
   );
   const rawBody = envelope?.rawBody;
   if (typeof rawBody !== "string") {
@@ -220,23 +269,27 @@ export async function forwardRawEnvelope({
     const response = await fetchImpl(destination.toString(), {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
       headers,
       body: bodyBytes,
     });
     if (response.ok) {
-      await response.body?.cancel?.().catch?.(() => undefined);
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore stream cancellation error on completed 2xx response
+      }
       return {
         ok: true,
         statusCode: response.status,
       };
     }
-    const message = await readSafeErrorSummary(response);
+    const details = await readSafeErrorDetails(response);
     return {
       ok: false,
       statusCode: response.status,
-      error: "DOWNSTREAM_REJECTED",
-      message,
+      error: details.code,
+      message: details.message,
     };
   } catch (err) {
     const isTimeout =
@@ -246,9 +299,50 @@ export async function forwardRawEnvelope({
       statusCode: 502,
       error: "DOWNSTREAM_UNREACHABLE",
       message: isTimeout
-        ? `Local receiver timed out after ${timeoutMs}ms.`
+        ? `Local receiver timed out after ${effectiveTimeoutMs}ms.`
         : "Local receiver is unreachable.",
     };
+  }
+}
+
+export function deriveHttpAckUrl(relayUrl) {
+  try {
+    const parsed = new URL(String(relayUrl || "").trim());
+    const match = /^\/ws\/([^/?#]+)$/.exec(parsed.pathname);
+    if (!match) return null;
+    parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    parsed.pathname = `/ack/${match[1]}`;
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export async function sendHttpAckFallback({ relayUrl, relayToken, ackFrame, fetchImpl = fetch }) {
+  const ackUrl = deriveHttpAckUrl(relayUrl);
+  if (!ackUrl || !relayToken || !ackFrame?.deliveryId) return false;
+  try {
+    const res = await fetchImpl(ackUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${relayToken}`,
+      },
+      body: JSON.stringify(ackFrame),
+    });
+    try {
+      await res.body?.cancel?.();
+    } catch {}
+    return res.ok;
+  } catch (err) {
+    console.error(
+      `[gigbotic-relay-bridge] HTTP ACK fallback failed for delivery ${ackFrame.deliveryId}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return false;
   }
 }
 
@@ -301,6 +395,7 @@ export function connectRelayWebSocket({
   relayToken,
   onOpen,
   onMessage,
+  onActivity,
   onClose,
   onUpgradeRejected,
   onError,
@@ -346,6 +441,8 @@ export function connectRelayWebSocket({
   const sendJson = (payload) => {
     return sendRawFrame(0x01, Buffer.from(JSON.stringify(payload), "utf8"));
   };
+
+  const isOpen = () => !closed && Boolean(socket && !socket.destroyed && socket.writable);
 
   const close = (code = 1000, reason = "") => {
     if (closed) return;
@@ -528,11 +625,13 @@ export function connectRelayWebSocket({
         }
 
         if (opcode === 0x09) {
+          onActivity?.("ws_ping");
           sendRawFrame(0x0a, payload);
           continue;
         }
 
         if (opcode === 0x0a) {
+          onActivity?.("ws_pong");
           continue;
         }
 
@@ -555,6 +654,7 @@ export function connectRelayWebSocket({
             const text = Buffer.concat(fragments, fragmentBytes).toString("utf8");
             fragments = [];
             fragmentBytes = 0;
+            onActivity?.("ws_text");
             onMessage?.(text);
           }
         } else {
@@ -583,6 +683,7 @@ export function connectRelayWebSocket({
   return {
     sendJson,
     sendPing: (payload = Buffer.alloc(0)) => sendRawFrame(0x09, payload),
+    isOpen,
     close,
   };
 }
@@ -600,41 +701,151 @@ export function createRelayBridge(config, deps = {}) {
     throw new Error("Configure relayToken before creating the relay bridge.");
   }
   const forwardUrl = validateForwardUrl(config?.forwardUrl ?? DEFAULT_FORWARD_URL).toString();
-  const timeoutMs = Number(config?.timeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS);
+  const log = deps.onLog ?? ((msg) => console.log(`[gigbotic-relay-bridge] ${msg}`));
+  const { timeoutMs } = clampForwardTimeoutMs(
+    config?.timeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS,
+    (warnMsg) => log(warnMsg)
+  );
   const maxConcurrency = Number(config?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
   const baseBackoffMs = Number(config?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS);
   const maxBackoffMs = Number(config?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
   const drainTimeoutMs = Number(config?.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
+  const heartbeatIntervalMs = Number(
+    config?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS
+  );
+  const silenceTimeoutMs = Number(config?.silenceTimeoutMs ?? DEFAULT_SILENCE_TIMEOUT_MS);
 
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const log = deps.onLog ?? ((msg) => console.log(`[gigbotic-relay-bridge] ${msg}`));
+  const connectSocketImpl = deps.connectSocketImpl ?? connectRelayWebSocket;
 
   let stopped = false;
   let connected = false;
+  let status = "disconnected";
   let reconnectAttempts = 0;
   let reconnectTimer = null;
+  let heartbeatTimer = null;
+  let watchdogTimer = null;
   let activeWs = null;
   let fatalExitCode = null;
   let activeCount = 0;
+  let lastActivityAt = 0;
+  let lastPingSentAt = null;
+  let lastPongAt = null;
+  let latencyMs = null;
+  let serverTimeMs = null;
+  let clockSkewMs = null;
+  let lastError = null;
+  let watchdogReconnects = 0;
   const pendingQueue = [];
   const inFlightPromises = new Set();
+
+  const getState = () => ({
+    connected,
+    status,
+    stopped,
+    timeoutMs,
+    inFlight: activeCount,
+    queued: pendingQueue.length,
+    reconnectAttempts,
+    fatalExitCode,
+    lastActivityAt: lastActivityAt ? new Date(lastActivityAt).toISOString() : null,
+    lastPongAt: lastPongAt ? new Date(lastPongAt).toISOString() : null,
+    latencyMs,
+    serverTimeMs,
+    clockSkewMs,
+    lastError,
+    watchdogReconnects,
+  });
+
+  const emitTelemetry = () => {
+    deps.onTelemetry?.(getState());
+  };
+
+  const clearSocketTimers = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const startSocketWatchdog = (ws) => {
+    clearSocketTimers();
+    lastActivityAt = Date.now();
+    lastPingSentAt = null;
+
+    if (heartbeatIntervalMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        if (stopped || activeWs !== ws) {
+          clearSocketTimers();
+          return;
+        }
+        const now = Date.now();
+        lastPingSentAt = now;
+        ws.sendPing?.();
+        const ok = ws.sendJson({
+          type: "ping",
+          timestamp: new Date(now).toISOString(),
+          clientTimeMs: now,
+        });
+        if (!ok) {
+          clearSocketTimers();
+          ws.close(4000, "Heartbeat write failed");
+        }
+      }, heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+    }
+
+    if (silenceTimeoutMs > 0) {
+      const checkIntervalMs = Math.min(5_000, Math.max(20, Math.floor(silenceTimeoutMs / 4)));
+      watchdogTimer = setInterval(() => {
+        if (stopped || activeWs !== ws) {
+          clearSocketTimers();
+          return;
+        }
+        const silentForMs = Date.now() - lastActivityAt;
+        if (silentForMs >= silenceTimeoutMs) {
+          watchdogReconnects += 1;
+          lastError = `Relay socket silent for ${Math.round(silentForMs / 1000)}s (watchdog ${Math.round(silenceTimeoutMs / 1000)}s); reconnecting.`;
+          log(lastError);
+          clearSocketTimers();
+          connected = false;
+          if (activeWs === ws) activeWs = null;
+          status = "reconnecting";
+          emitTelemetry();
+          ws.close(4000, "Silence watchdog timeout");
+          scheduleReconnect("silence watchdog timeout");
+        }
+      }, checkIntervalMs);
+      watchdogTimer.unref?.();
+    }
+  };
 
   const triggerFatal = (info) => {
     if (fatalExitCode !== null) return;
     fatalExitCode = 2;
     stopped = true;
     connected = false;
+    status = "auth_error";
+    lastError = info.reason || "Fatal relay authentication rejection.";
+    clearSocketTimers();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    log(`Fatal relay rejection (${info.reason}); exiting with code 2.`);
-    deps.onFatal?.({ exitCode: 2, ...info });
+    log(`Fatal relay rejection (${lastError}); exiting with code 2.`);
+    emitTelemetry();
+    deps.onFatal?.({ exitCode: 2, status: "auth_error", ...info });
   };
 
   const scheduleReconnect = (reason) => {
     if (stopped || fatalExitCode !== null) return;
     if (reconnectTimer) return;
+    status = "reconnecting";
+    emitTelemetry();
     const delayMs = computeBackoffMs(reconnectAttempts, baseBackoffMs, maxBackoffMs);
     reconnectAttempts += 1;
     log(`Disconnected (${reason}). Reconnecting in ${delayMs}ms...`);
@@ -645,7 +856,23 @@ export function createRelayBridge(config, deps = {}) {
     reconnectTimer.unref?.();
   };
 
-  const processDelivery = async (ws, msg) => {
+  const recordServerTime = (incomingServerTimeMs, { isPong = false } = {}) => {
+    if (typeof incomingServerTimeMs !== "number" || !Number.isFinite(incomingServerTimeMs)) {
+      return;
+    }
+    const now = Date.now();
+    serverTimeMs = incomingServerTimeMs;
+    if (isPong && lastPingSentAt !== null) {
+      latencyMs = Math.max(0, now - lastPingSentAt);
+      const midpoint = (lastPingSentAt + now) / 2;
+      clockSkewMs = Math.round(midpoint - incomingServerTimeMs);
+    } else {
+      clockSkewMs = Math.round(now - incomingServerTimeMs);
+    }
+    emitTelemetry();
+  };
+
+  const processDelivery = async (msg) => {
     const envelope = msg.envelope && typeof msg.envelope === "object" ? msg.envelope : msg;
     const deliveryId =
       typeof msg.deliveryId === "string" && msg.deliveryId.trim()
@@ -655,12 +882,22 @@ export function createRelayBridge(config, deps = {}) {
           : "";
     if (!deliveryId) return;
 
-    const outcome = await forwardRawEnvelope({
-      forwardUrl,
-      envelope,
-      timeoutMs,
-      fetchImpl,
-    });
+    let outcome;
+    try {
+      outcome = await forwardRawEnvelope({
+        forwardUrl,
+        envelope,
+        timeoutMs,
+        fetchImpl,
+      });
+    } catch (err) {
+      outcome = {
+        ok: false,
+        statusCode: 500,
+        error: "HANDLER_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
 
     const ackFrame = {
       type: "ack",
@@ -679,39 +916,95 @@ export function createRelayBridge(config, deps = {}) {
       ...(outcome.message ? { message: outcome.message } : {}),
     };
 
-    ws.sendJson(ackFrame);
-    ws.sendJson(resultFrame);
-    log(`Delivery ${deliveryId} -> HTTP ${outcome.statusCode} (${outcome.ok ? "ok" : outcome.error})`);
-    deps.onDelivery?.({ deliveryId, outcome, ackFrame, resultFrame });
+    let sentOverWs = false;
+    const currentWs = activeWs;
+    if (currentWs && (typeof currentWs.isOpen !== "function" || currentWs.isOpen())) {
+      sentOverWs = Boolean(currentWs.sendJson(ackFrame));
+      if (sentOverWs) {
+        currentWs.sendJson(resultFrame);
+      }
+    }
+
+    let sentOverHttp = false;
+    if (!sentOverWs) {
+      sentOverHttp = await sendHttpAckFallback({
+        relayUrl,
+        relayToken,
+        ackFrame,
+        fetchImpl,
+      });
+    }
+
+    if (!sentOverWs && !sentOverHttp) {
+      log(`Failed to deliver ACK for ${deliveryId} over both WS and HTTP fallback.`);
+    }
+
+    log(
+      `Delivery ${deliveryId} -> HTTP ${outcome.statusCode} (${outcome.ok ? "ok" : outcome.error})${sentOverHttp ? " [ack via HTTP fallback]" : ""}`
+    );
+    deps.onDelivery?.({
+      deliveryId,
+      outcome,
+      ackFrame,
+      resultFrame,
+      viaHttpFallback: !sentOverWs && sentOverHttp,
+    });
   };
 
   const pumpQueue = () => {
     while (activeCount < maxConcurrency && pendingQueue.length > 0) {
       const next = pendingQueue.shift();
       activeCount += 1;
-      const promise = processDelivery(next.ws, next.msg)
-        .catch(() => undefined)
-        .finally(() => {
+      const promise = (async () => {
+        try {
+          await processDelivery(next.msg);
+        } catch (err) {
+          log(
+            `Unexpected error processing delivery: ${err instanceof Error ? err.message : String(err)}`
+          );
+        } finally {
           activeCount -= 1;
           inFlightPromises.delete(promise);
           pumpQueue();
-        });
+        }
+      })();
       inFlightPromises.add(promise);
     }
   };
 
   const connect = () => {
     if (stopped || fatalExitCode !== null) return;
-    const ws = connectRelayWebSocket({
+    status = "connecting";
+    emitTelemetry();
+    const ws = connectSocketImpl({
       relayUrl,
       relayToken,
       onOpen: () => {
+        if (activeWs !== ws || stopped) return;
         connected = true;
+        status = "connected";
+        lastError = null;
         reconnectAttempts = 0;
+        startSocketWatchdog(ws);
         log(`Connected to Managed Relay; forwarding to ${forwardUrl}`);
-        deps.onConnected?.();
+        emitTelemetry();
+        deps.onConnected?.(getState());
+      },
+      onActivity: (kind) => {
+        if (activeWs !== ws) return;
+        const now = Date.now();
+        lastActivityAt = now;
+        if (kind === "ws_pong") {
+          lastPongAt = now;
+          if (lastPingSentAt !== null) {
+            latencyMs = Math.max(0, now - lastPingSentAt);
+          }
+          emitTelemetry();
+        }
       },
       onMessage: (rawText) => {
+        if (activeWs !== ws) return;
+        lastActivityAt = Date.now();
         let msg;
         try {
           msg = JSON.parse(rawText);
@@ -721,20 +1014,43 @@ export function createRelayBridge(config, deps = {}) {
         if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
         if (msg.type === "connected") {
           reconnectAttempts = 0;
+          if (typeof msg.serverTimeMs === "number") {
+            recordServerTime(msg.serverTimeMs, { isPong: false });
+          } else if (typeof msg.timestamp === "string") {
+            const parsedTs = Date.parse(msg.timestamp);
+            if (Number.isFinite(parsedTs)) recordServerTime(parsedTs, { isPong: false });
+          }
+          return;
+        }
+        if (msg.type === "pong") {
+          lastPongAt = Date.now();
+          if (typeof msg.serverTimeMs === "number") {
+            recordServerTime(msg.serverTimeMs, { isPong: true });
+          } else if (lastPingSentAt !== null) {
+            latencyMs = Math.max(0, lastPongAt - lastPingSentAt);
+            emitTelemetry();
+          }
           return;
         }
         if (msg.type === "ping") {
-          ws.sendJson({ type: "pong", timestamp: new Date().toISOString() });
+          ws.sendJson({
+            type: "pong",
+            timestamp: new Date().toISOString(),
+            clientTimeMs: Date.now(),
+          });
           return;
         }
         if (msg.type === "webhook") {
-          pendingQueue.push({ ws, msg });
+          pendingQueue.push({ msg });
           pumpQueue();
         }
       },
       onUpgradeRejected: (statusCode) => {
         connected = false;
-        activeWs = null;
+        if (activeWs === ws) {
+          activeWs = null;
+          clearSocketTimers();
+        }
         if (FATAL_HTTP_STATUSES.has(statusCode)) {
           triggerFatal({
             statusCode,
@@ -742,12 +1058,17 @@ export function createRelayBridge(config, deps = {}) {
           });
           return;
         }
-        deps.onDisconnected?.({ statusCode });
+        lastError = `Relay upgrade rejected (HTTP ${statusCode})`;
+        deps.onDisconnected?.({ statusCode, lastError });
         scheduleReconnect(`HTTP ${statusCode}`);
       },
       onClose: ({ code, reason }) => {
+        const wasActive = activeWs === ws;
         connected = false;
-        if (activeWs === ws) activeWs = null;
+        if (wasActive) {
+          activeWs = null;
+          clearSocketTimers();
+        }
         if (code === FATAL_WS_CLOSE_CODE) {
           triggerFatal({
             closeCode: code,
@@ -755,8 +1076,10 @@ export function createRelayBridge(config, deps = {}) {
           });
           return;
         }
-        deps.onDisconnected?.({ code, reason });
-        scheduleReconnect(`WS close ${code}`);
+        if (!stopped && wasActive) {
+          deps.onDisconnected?.({ code, reason });
+          scheduleReconnect(`WS close ${code}`);
+        }
       },
       onError: () => {
         // Handled through onClose / onUpgradeRejected
@@ -773,6 +1096,8 @@ export function createRelayBridge(config, deps = {}) {
 
   const stop = async () => {
     stopped = true;
+    status = "disconnected";
+    clearSocketTimers();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -792,16 +1117,8 @@ export function createRelayBridge(config, deps = {}) {
       activeWs = null;
       ws.close(1000, "shutdown");
     }
+    emitTelemetry();
   };
-
-  const getState = () => ({
-    connected,
-    stopped,
-    inFlight: activeCount,
-    queued: pendingQueue.length,
-    reconnectAttempts,
-    fatalExitCode,
-  });
 
   return { start, stop, getState };
 }
