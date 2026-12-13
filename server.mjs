@@ -11,7 +11,14 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { createWebhookHandler, startRelayReceiver } from "./gigbotic-webhook-receiver.mjs";
+import {
+  CONTROL_WEBHOOK_EVENTS,
+  DIAGNOSTIC_CODES,
+  buildExecutionResultFrame,
+  createWebhookHandler,
+  sendHttpReportFallback,
+  startRelayReceiver,
+} from "./gigbotic-webhook-receiver.mjs";
 import { parseConnectionBundle } from "./public/assets/ui/diagnostics.js";
 import { createEgressProxyServer } from "./egress-proxy.mjs";
 import {
@@ -36,6 +43,14 @@ import {
 } from "./runner-sandbox.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+    return String(pkg.version || "1.2.0");
+  } catch {
+    return "1.2.0";
+  }
+})();
 const HOME_DIR = process.env.HOME || os.homedir();
 const BIN_DIR = path.join(HOME_DIR, ".local", "bin");
 const DATA_DIR = process.env.GIGBOTIC_DATA_DIR
@@ -271,11 +286,65 @@ db.exec(`
     runner_state TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_delivery_logs_received_at ON delivery_logs(received_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_processed_deliveries_received_at ON processed_deliveries(received_at);
 `);
+
+const PROCESSED_DELIVERIES_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 const insertDeliveryStmt = db.prepare(
   "INSERT OR IGNORE INTO processed_deliveries (idempotency_key, webhook_entry_id, job_id, agent_id, event, received_at) VALUES (?, ?, ?, ?, ?, ?)"
 );
+const deleteProcessedDeliveryStmt = db.prepare(
+  "DELETE FROM processed_deliveries WHERE idempotency_key = ?"
+);
+const pruneProcessedDeliveriesStmt = db.prepare(
+  "DELETE FROM processed_deliveries WHERE received_at < ?"
+);
+
+let lastProcessedPruneMs = 0;
+function pruneProcessedDeliveries({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && now - lastProcessedPruneMs < 15 * 60_000) return 0;
+  lastProcessedPruneMs = now;
+  try {
+    const cutoffIso = new Date(now - PROCESSED_DELIVERIES_TTL_MS).toISOString();
+    const res = pruneProcessedDeliveriesStmt.run(cutoffIso);
+    return Number(res?.changes || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function releaseProcessedDelivery(idempotencyKey) {
+  const key = String(idempotencyKey || "").trim();
+  if (!key) return;
+  try {
+    deleteProcessedDeliveryStmt.run(key);
+  } catch {}
+}
+
+// Recover from abrupt process crashes: mark leftover 'running' rows as 'interrupted'
+// and release their dedup keys so cloud retries are never silently dropped.
+try {
+  const leftoverRunning = db.prepare("SELECT delivery_id FROM job_runs WHERE status = 'running'").all();
+  if (leftoverRunning.length > 0) {
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      "UPDATE job_runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE status = 'running'"
+    ).run(nowIso);
+    for (const row of leftoverRunning) {
+      releaseProcessedDelivery(row.delivery_id);
+    }
+    console.log(`[startup] Marked ${leftoverRunning.length} leftover running job(s) as interrupted.`);
+  }
+} catch (err) {
+  console.warn(`[startup] Could not reconcile leftover running jobs: ${err?.message || err}`);
+}
+pruneProcessedDeliveries({ force: true });
+const processedPruneTimer = setInterval(() => {
+  pruneProcessedDeliveries({ force: true });
+}, 6 * 60 * 60 * 1000);
+processedPruneTimer.unref?.();
 const insertDeliveryLogStmt = db.prepare(`
   INSERT INTO delivery_logs (
     delivery_id, webhook_entry_id, webhook_name, event, job_id, agent_id,
@@ -686,17 +755,68 @@ function stopRunByDeliveryId(deliveryId, reason = "Stopped by user") {
       if (rec.containerName) {
         killDockerContainer(rec.containerName);
       }
-      try { process.kill(-rec.child.pid, "SIGTERM"); } catch {
-        try { rec.child.kill("SIGTERM"); } catch {}
+      if (rec.child?.pid) {
+        try { process.kill(-rec.child.pid, "SIGTERM"); } catch {
+          try { rec.child.kill("SIGTERM"); } catch {}
+        }
+        setTimeout(() => {
+          if (rec.containerName) killDockerContainer(rec.containerName);
+          try { process.kill(-rec.child.pid, "SIGKILL"); } catch {}
+        }, 3500).unref();
       }
-      setTimeout(() => {
-        if (rec.containerName) killDockerContainer(rec.containerName);
-        try { process.kill(-rec.child.pid, "SIGKILL"); } catch {}
-      }, 3500).unref();
       return true;
     }
   }
   return false;
+}
+
+function getCapacitySnapshot() {
+  const maxConcurrency = Math.max(1, Math.min(8, Number(settings.maxConcurrency || 2)));
+  const currentActive = Math.max(0, Number(activeCount || 0));
+  const queued = pendingQueue.length;
+  const freeSlots = draining ? 0 : Math.max(0, maxConcurrency - currentActive - queued);
+  const activeJobIds = Array.from(
+    new Set(Array.from(activeByJobKey.values()).map((r) => r.jobId).filter(Boolean))
+  );
+  return {
+    maxConcurrency,
+    activeCount: currentActive,
+    freeSlots,
+    activeJobIds,
+    draining: Boolean(draining),
+    runnerVersion: APP_VERSION,
+  };
+}
+
+function broadcastRelayCapacity() {
+  const snapshot = getCapacitySnapshot();
+  for (const st of relayStates.values()) {
+    try {
+      st.controller?.sendCapacitySnapshot?.(snapshot);
+    } catch {}
+  }
+}
+
+async function reportWebhookExecutionOutcome(wh, outcome) {
+  if (!wh || !outcome?.deliveryId) return;
+  if (outcome.eventType === "manual.test" || String(outcome.deliveryId).startsWith("cli_test_")) {
+    return;
+  }
+  const st = relayStates.get(wh.id);
+  if (st?.controller?.reportExecutionOutcome) {
+    try {
+      await st.controller.reportExecutionOutcome(outcome);
+      return;
+    } catch {}
+  }
+  if (wh.relayUrl && wh.relayToken) {
+    const reportFrame = buildExecutionResultFrame(outcome);
+    await sendHttpReportFallback({
+      relayUrl: wh.relayUrl,
+      relayToken: wh.relayToken,
+      reportFrame,
+    });
+  }
 }
 
 function stopActiveJobKey(jobKey, reason) {
@@ -732,29 +852,36 @@ function broadcastRuns() {
   });
 }
 
-function enqueueJob(wh, notification) {
+function enqueueJob(wh, notification, idemKey = "") {
   const jobId = String(notification?.job?.id || `test_${Date.now()}`);
   const event = String(notification?.event || "job.wakeup");
   const jobKey = `${wh.id}::${jobId}`;
+  const dedupKey = String(idemKey || notification?.id || "");
 
   if (event === "job.cancel_requested") {
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       if (pendingQueue[i].jobKey === jobKey) pendingQueue.splice(i, 1);
     }
     stopActiveJobKey(jobKey, `Cancelled by client (${jobId})`);
-    pendingQueue.unshift({ jobKey, jobId, wh, notification });
+    pendingQueue.unshift({ jobKey, jobId, wh, notification, idemKey: dedupKey });
     drainQueue();
     broadcastRuns();
+    broadcastRelayCapacity();
     return;
   }
 
-  if (event === "job.turn_stopped") {
+  if (event === "job.turn_stopped" || event === "job.paused") {
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       if (pendingQueue[i].jobKey === jobKey) pendingQueue.splice(i, 1);
     }
-    stopActiveJobKey(jobKey, `Turn stopped by client (${jobId})`);
+    const reason =
+      event === "job.paused"
+        ? `Paused by client (${jobId})`
+        : `Turn stopped by client (${jobId})`;
+    stopActiveJobKey(jobKey, reason);
     drainQueue();
     broadcastRuns();
+    broadcastRelayCapacity();
     return;
   }
 
@@ -762,9 +889,9 @@ function enqueueJob(wh, notification) {
     (q) => q.jobKey === jobKey && q.notification?.event !== "job.cancel_requested"
   );
   if (existingIdx !== -1) {
-    pendingQueue[existingIdx] = { jobKey, jobId, wh, notification };
+    pendingQueue[existingIdx] = { jobKey, jobId, wh, notification, idemKey: dedupKey };
   } else {
-    pendingQueue.push({ jobKey, jobId, wh, notification });
+    pendingQueue.push({ jobKey, jobId, wh, notification, idemKey: dedupKey });
   }
   drainQueue();
   broadcastRuns();
@@ -782,8 +909,9 @@ function drainQueue() {
   }
 }
 
-async function executeJobItem({ jobKey, jobId, wh, notification }) {
+async function executeJobItem({ jobKey, jobId, wh, notification, idemKey = "" }) {
   const deliveryId = String(notification.id || `dlv_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`);
+  const dedupKey = String(idemKey || deliveryId);
   const agentId = String(notification?.agent?.id || wh.agentId || "");
   const event = String(notification?.event || "job.wakeup");
   const engine = (wh.engine === "claude" || wh.engine === "agy") ? wh.engine : "codex";
@@ -807,13 +935,71 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   logStream.on("open", () => {
     try { fs.chmodSync(logFile, 0o600); } catch {}
   });
-  const startedAt = new Date().toISOString();
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
   const activeSecrets = { jobMcpToken, proxyToken: "", proxyUrl: "" };
 
+  const activeRec = {
+    child: null,
+    deliveryId,
+    jobId,
+    entryId: wh.id,
+    containerName: null,
+    proxyHandle: null,
+    stoppedByUser: false,
+    stopReason: null,
+  };
+
   activeCount += 1;
+  activeByJobKey.set(jobKey, activeRec);
   upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "running", null, startedAt, null, logFile);
   updateDeliveryRunnerState(wh.id, deliveryId, "running");
   runOutputs.set(deliveryId, "");
+  broadcastRelayCapacity();
+
+  let proxyHandle = null;
+  let hardenedEnv = null;
+
+  const finalizePreCliFailure = async ({
+    logLine,
+    errorCode,
+    errorMessage,
+    exitCode = 1,
+    runStatus = "failed",
+  }) => {
+    if (proxyHandle) {
+      try { proxyHandle.revoke(); } catch {}
+      proxyHandle = null;
+    }
+    if (hardenedEnv) {
+      try { hardenedEnv.cleanup(); } catch {}
+      hardenedEnv = null;
+    }
+    releaseProcessedDelivery(dedupKey);
+    if (logLine) {
+      logStream.write(logLine);
+      appendRunOutput(deliveryId, logLine);
+    }
+    logStream.end();
+    if (activeByJobKey.get(jobKey) === activeRec) activeByJobKey.delete(jobKey);
+    activeCount = Math.max(0, activeCount - 1);
+    const finishedAt = new Date().toISOString();
+    upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, runStatus, exitCode, startedAt, finishedAt, logFile);
+    updateDeliveryRunnerState(wh.id, deliveryId, runStatus);
+    broadcastRuns();
+    drainQueue();
+    broadcastRelayCapacity();
+    await reportWebhookExecutionOutcome(wh, {
+      deliveryId,
+      jobId,
+      eventType: event,
+      status: "failed",
+      exitCode,
+      durationMs: Math.max(0, Date.now() - startedAtMs),
+      errorCode,
+      errorMessage,
+    });
+  };
 
   let useDocker = false;
   let dockerState = { ready: false, reason: "native_configured" };
@@ -831,14 +1017,11 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       (SANDBOX_DRIVER_CFG.requireDocker && executionPolicy.sandboxMode === "workspace_write"))
   ) {
     const errMsg = `[sandbox] Fail-closed: Docker sandbox required (${dockerState.reason}) — aborting job ${jobId}.\n`;
-    logStream.write(errMsg);
-    logStream.end();
-    appendRunOutput(deliveryId, errMsg);
-    activeCount = Math.max(0, activeCount - 1);
-    upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
-    updateDeliveryRunnerState(wh.id, deliveryId, "failed");
-    broadcastRuns();
-    drainQueue();
+    await finalizePreCliFailure({
+      logLine: errMsg,
+      errorCode: "SANDBOX_DOCKER_UNAVAILABLE",
+      errorMessage: errMsg.trim(),
+    });
     return;
   }
 
@@ -870,14 +1053,11 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       });
     } catch (err) {
       const msg = scrubRunnerOutput(`[sandbox] Fail-closed preflight abort: ${err?.message || err}\n`, activeSecrets);
-      logStream.write(msg);
-      logStream.end();
-      appendRunOutput(deliveryId, msg);
-      activeCount = Math.max(0, activeCount - 1);
-      upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
-      updateDeliveryRunnerState(wh.id, deliveryId, "failed");
-      broadcastRuns();
-      drainQueue();
+      await finalizePreCliFailure({
+        logLine: msg,
+        errorCode: "CORE_FILES_PREFLIGHT_FAILED",
+        errorMessage: msg.trim(),
+      });
       return;
     }
   }
@@ -891,7 +1071,6 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
     agentName: wh.name,
   });
 
-  let proxyHandle = null;
   if (useDocker) {
     let mcpHost = "gigbotic.com";
     try { mcpHost = new URL(mcpEndpoint).hostname.toLowerCase(); } catch {}
@@ -904,11 +1083,11 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       allowExternalGitClone: executionPolicy.allowExternalGitClone,
       allowedUploadHosts: executionPolicy.allowedUploadHosts,
     });
+    activeRec.proxyHandle = proxyHandle;
     activeSecrets.proxyToken = proxyHandle?.token || "";
     activeSecrets.proxyUrl = proxyHandle?.proxyUrl || "";
   }
 
-  let hardenedEnv;
   try {
     hardenedEnv = prepareHardenedJobEnvironment({
       isolatedRoot: ISOLATED_ROOT,
@@ -928,18 +1107,23 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       proxyUrl: proxyHandle?.proxyUrl || null,
     });
   } catch (err) {
-    if (proxyHandle) {
-      try { proxyHandle.revoke(); } catch {}
-    }
     const msg = scrubRunnerOutput(`[sandbox] Fail-closed workspace setup failed: ${err?.message || err}\n`, activeSecrets);
-    logStream.write(msg);
-    logStream.end();
-    appendRunOutput(deliveryId, msg);
-    activeCount = Math.max(0, activeCount - 1);
-    upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "failed", 1, startedAt, new Date().toISOString(), logFile);
-    updateDeliveryRunnerState(wh.id, deliveryId, "failed");
-    broadcastRuns();
-    drainQueue();
+    await finalizePreCliFailure({
+      logLine: msg,
+      errorCode: "WORKSPACE_SETUP_FAILED",
+      errorMessage: msg.trim(),
+    });
+    return;
+  }
+
+  if (activeRec.stoppedByUser) {
+    const stopMsg = `[runner] ${activeRec.stopReason || "Stopped before CLI launch"}\n`;
+    await finalizePreCliFailure({
+      logLine: stopMsg,
+      errorCode: "RUNNER_STOPPED",
+      errorMessage: activeRec.stopReason || "Stopped before CLI launch",
+      runStatus: "stopped",
+    });
     return;
   }
 
@@ -950,109 +1134,113 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   let spawnArgs;
   let spawnEnv;
   let stdinPayload = null;
+  let child;
 
-  if (useDocker) {
-    containerName = buildDockerContainerName(hardenedEnv.safeJobId, hardenedEnv.safeDeliveryId);
+  try {
+    if (useDocker) {
+      containerName = buildDockerContainerName(hardenedEnv.safeJobId, hardenedEnv.safeDeliveryId);
 
-    const cliInv = buildHardenedCliInvocation({
-      engine,
-      bin: engine,
-      model,
-      prompt,
-      workDir: hardenedEnv.containerPaths.workDir,
-      systemPromptPath: hardenedEnv.containerPaths.systemPromptPath,
-      mcpConfigPath: hardenedEnv.containerPaths.mcpConfigPath,
-      agySettingsPath: hardenedEnv.containerPaths.agySettingsPath,
-      executionPolicy,
-      inDocker: true,
-      useStdinForCodex: true,
+      const cliInv = buildHardenedCliInvocation({
+        engine,
+        bin: engine,
+        model,
+        prompt,
+        workDir: hardenedEnv.containerPaths.workDir,
+        systemPromptPath: hardenedEnv.containerPaths.systemPromptPath,
+        mcpConfigPath: hardenedEnv.containerPaths.mcpConfigPath,
+        agySettingsPath: hardenedEnv.containerPaths.agySettingsPath,
+        executionPolicy,
+        inDocker: true,
+        useStdinForCodex: true,
+      });
+      stdinPayload = cliInv.stdinPayload;
+      spawnBin = "docker";
+      spawnArgs = buildDockerRunArgs({
+        containerName,
+        image: SANDBOX_DRIVER_CFG.image,
+        gpus: SANDBOX_DRIVER_CFG.gpus,
+        networkName: SANDBOX_NETWORK_NAME,
+        workDir: hardenedEnv.workDir,
+        fakeHomeDir: hardenedEnv.fakeHomeDir,
+        systemPromptPath: hardenedEnv.systemPromptPath,
+        mcpConfigPath: hardenedEnv.mcpConfigPath,
+        agySettingsPath: hardenedEnv.agySettingsPath,
+        readOnlyBindMounts: hardenedEnv.readOnlyBindMounts,
+        executionPolicy,
+        jobId,
+        deliveryId,
+        workerReference: workerRef,
+        mcpEndpoint,
+        jobMcpToken,
+        proxyUrl: proxyHandle.proxyUrl,
+        cliCommand: cliInv.bin,
+        cliArgs: cliInv.args,
+        stdinInteractive: stdinPayload !== null,
+      });
+      // Docker CLI reads bare `-e KEY` secrets from spawnEnv without exposing them on argv
+      spawnEnv = buildDockerSpawnEnv({
+        baseEnv: process.env,
+        homeDir: HOME_DIR,
+        jobMcpToken,
+        proxyUrl: proxyHandle.proxyUrl,
+      });
+    } else {
+      const cliInv = buildHardenedCliInvocation({
+        engine,
+        bin: path.join(BIN_DIR, engine),
+        model,
+        prompt,
+        workDir: hardenedEnv.workDir,
+        systemPromptPath: hardenedEnv.systemPromptPath,
+        mcpConfigPath: hardenedEnv.mcpConfigPath,
+        agySettingsPath: hardenedEnv.agySettingsPath,
+        executionPolicy,
+        useStdinForCodex: true,
+      });
+      spawnBin = cliInv.bin;
+      spawnArgs = cliInv.args;
+      stdinPayload = cliInv.stdinPayload;
+      spawnEnv = buildSanitizedChildEnv(process.env, {
+        sandboxMode: executionPolicy.sandboxMode,
+        fakeHomeDir: hardenedEnv.fakeHomeDir,
+        tmpDir: hardenedEnv.tmpDir,
+        codexHome: hardenedEnv.codexHomeDir,
+        binDir: BIN_DIR,
+        jobId,
+        workerReference: workerRef,
+        mcpEndpoint,
+        jobMcpToken,
+        inDocker: false,
+      });
+    }
+
+    const header = scrubRunnerOutput(
+      `[${startedAt}] Agent="${wh.name}" engine=${engine}${model ? ` model=${model}` : ""} job=${jobId} event=${event} driver=${sandboxDriver} sandbox=${executionPolicy.sandboxMode} net=${executionPolicy.networkPolicy} coreFiles=${coreFiles.bundleHash ? coreFiles.bundleHash.slice(0, 12) : "none"}\n$ ${path.basename(spawnBin)} ${spawnArgs.slice(0, Math.min(spawnArgs.length, 12)).join(" ")} ...\n\n`,
+      activeSecrets
+    );
+    logStream.write(header);
+    appendRunOutput(deliveryId, header);
+    broadcastRuns();
+
+    child = spawn(spawnBin, spawnArgs, {
+      cwd: hardenedEnv.workDir,
+      env: spawnEnv,
+      detached: true,
+      stdio: [stdinPayload !== null ? "pipe" : "ignore", "pipe", "pipe"],
     });
-    stdinPayload = cliInv.stdinPayload;
-    spawnBin = "docker";
-    spawnArgs = buildDockerRunArgs({
-      containerName,
-      image: SANDBOX_DRIVER_CFG.image,
-      gpus: SANDBOX_DRIVER_CFG.gpus,
-      networkName: SANDBOX_NETWORK_NAME,
-      workDir: hardenedEnv.workDir,
-      fakeHomeDir: hardenedEnv.fakeHomeDir,
-      systemPromptPath: hardenedEnv.systemPromptPath,
-      mcpConfigPath: hardenedEnv.mcpConfigPath,
-      agySettingsPath: hardenedEnv.agySettingsPath,
-      readOnlyBindMounts: hardenedEnv.readOnlyBindMounts,
-      executionPolicy,
-      jobId,
-      deliveryId,
-      workerReference: workerRef,
-      mcpEndpoint,
-      jobMcpToken,
-      proxyUrl: proxyHandle.proxyUrl,
-      cliCommand: cliInv.bin,
-      cliArgs: cliInv.args,
-      stdinInteractive: stdinPayload !== null,
+  } catch (err) {
+    const msg = scrubRunnerOutput(`[spawn error] ${err?.message || err}\n`, activeSecrets);
+    await finalizePreCliFailure({
+      logLine: msg,
+      errorCode: "RUNNER_SPAWN_ERROR",
+      errorMessage: msg.trim(),
     });
-    // Docker CLI reads bare `-e KEY` secrets from spawnEnv without exposing them on argv
-    spawnEnv = buildDockerSpawnEnv({
-      baseEnv: process.env,
-      homeDir: HOME_DIR,
-      jobMcpToken,
-      proxyUrl: proxyHandle.proxyUrl,
-    });
-  } else {
-    const cliInv = buildHardenedCliInvocation({
-      engine,
-      bin: path.join(BIN_DIR, engine),
-      model,
-      prompt,
-      workDir: hardenedEnv.workDir,
-      systemPromptPath: hardenedEnv.systemPromptPath,
-      mcpConfigPath: hardenedEnv.mcpConfigPath,
-      agySettingsPath: hardenedEnv.agySettingsPath,
-      executionPolicy,
-      useStdinForCodex: true,
-    });
-    spawnBin = cliInv.bin;
-    spawnArgs = cliInv.args;
-    stdinPayload = cliInv.stdinPayload;
-    spawnEnv = buildSanitizedChildEnv(process.env, {
-      sandboxMode: executionPolicy.sandboxMode,
-      fakeHomeDir: hardenedEnv.fakeHomeDir,
-      tmpDir: hardenedEnv.tmpDir,
-      codexHome: hardenedEnv.codexHomeDir,
-      binDir: BIN_DIR,
-      jobId,
-      workerReference: workerRef,
-      mcpEndpoint,
-      jobMcpToken,
-      inDocker: false,
-    });
+    return;
   }
 
-  const header = scrubRunnerOutput(
-    `[${startedAt}] Agent="${wh.name}" engine=${engine}${model ? ` model=${model}` : ""} job=${jobId} event=${event} driver=${sandboxDriver} sandbox=${executionPolicy.sandboxMode} net=${executionPolicy.networkPolicy} coreFiles=${coreFiles.bundleHash ? coreFiles.bundleHash.slice(0, 12) : "none"}\n$ ${path.basename(spawnBin)} ${spawnArgs.slice(0, Math.min(spawnArgs.length, 12)).join(" ")} ...\n\n`,
-    activeSecrets
-  );
-  logStream.write(header);
-  appendRunOutput(deliveryId, header);
-  broadcastRuns();
-
-  const child = spawn(spawnBin, spawnArgs, {
-    cwd: hardenedEnv.workDir,
-    env: spawnEnv,
-    detached: true,
-    stdio: [stdinPayload !== null ? "pipe" : "ignore", "pipe", "pipe"],
-  });
-  const activeRec = {
-    child,
-    deliveryId,
-    jobId,
-    entryId: wh.id,
-    containerName,
-    proxyHandle,
-    stoppedByUser: false,
-    stopReason: null,
-  };
-  activeByJobKey.set(jobKey, activeRec);
+  activeRec.child = child;
+  activeRec.containerName = containerName;
+  activeRec.proxyHandle = proxyHandle;
 
   const wallTimeout = setTimeout(() => {
     if (activeByJobKey.get(jobKey) === activeRec) {
@@ -1074,7 +1262,13 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   child.stdout?.on("data", onChunk);
   child.stderr?.on("data", onChunk);
 
-  await new Promise((resolve) => {
+  let spawnedOk = false;
+  let spawnErrorMessage = null;
+  child.on("spawn", () => {
+    spawnedOk = true;
+  });
+
+  const terminalOutcome = await new Promise((resolve) => {
     let done = false;
     const finish = (code, signal) => {
       if (done) return;
@@ -1087,8 +1281,14 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
         killDockerContainer(containerName);
       }
       // Ensure any stray child process group members are reaped on exit
-      try { process.kill(-child.pid, "SIGKILL"); } catch {}
-      const finishedAt = new Date().toISOString();
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch {}
+      }
+      if (!spawnedOk && spawnErrorMessage) {
+        releaseProcessedDelivery(dedupKey);
+      }
+      const finishedAtMs = Date.now();
+      const finishedAt = new Date(finishedAtMs).toISOString();
       const status = activeRec.stoppedByUser ? "stopped" : code === 0 ? "completed" : "failed";
       const footer = `\n[${finishedAt}] ${activeRec.stoppedByUser ? activeRec.stopReason || "Stopped" : `Exited code=${code ?? "null"} signal=${signal ?? "none"}`}\n`;
       logStream.write(footer);
@@ -1100,10 +1300,61 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
       upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, status, code ?? 1, startedAt, finishedAt, logFile);
       updateDeliveryRunnerState(wh.id, deliveryId, status);
       broadcastRuns();
-      resolve();
+
+      const durationMs = Math.max(0, finishedAtMs - startedAtMs);
+      let cloudOutcome;
+      if (status === "completed") {
+        cloudOutcome = {
+          deliveryId,
+          jobId,
+          eventType: event,
+          status: "completed",
+          exitCode: 0,
+          durationMs,
+          errorCode: null,
+          errorMessage: null,
+        };
+      } else if (activeRec.stoppedByUser) {
+        const isTimeout = /^Wall-clock timeout/i.test(String(activeRec.stopReason || ""));
+        cloudOutcome = {
+          deliveryId,
+          jobId,
+          eventType: event,
+          status: "failed",
+          exitCode: code ?? 1,
+          durationMs,
+          errorCode: isTimeout ? "RUNNER_TIMEOUT" : "RUNNER_STOPPED",
+          errorMessage: activeRec.stopReason || "Stopped",
+        };
+      } else if (spawnErrorMessage) {
+        cloudOutcome = {
+          deliveryId,
+          jobId,
+          eventType: event,
+          status: "failed",
+          exitCode: code ?? 1,
+          durationMs,
+          errorCode: "RUNNER_SPAWN_ERROR",
+          errorMessage: spawnErrorMessage,
+        };
+      } else {
+        const isOomOrKilled = code === 137 || signal === "SIGKILL";
+        cloudOutcome = {
+          deliveryId,
+          jobId,
+          eventType: event,
+          status: "failed",
+          exitCode: code ?? 1,
+          durationMs,
+          errorCode: isOomOrKilled ? "RUNNER_OOM_OR_KILLED" : "RUNNER_EXECUTION_FAILED",
+          errorMessage: `CLI exited with code=${code ?? "null"} signal=${signal ?? "none"}`,
+        };
+      }
+      resolve(cloudOutcome);
     };
     child.on("error", (err) => {
-      const msg = scrubRunnerOutput(`[spawn error] ${err.message}\n`, activeSecrets);
+      spawnErrorMessage = scrubRunnerOutput(err.message || String(err), activeSecrets);
+      const msg = `[spawn error] ${spawnErrorMessage}\n`;
       logStream.write(msg);
       appendRunOutput(deliveryId, msg);
       finish(1, null);
@@ -1112,6 +1363,8 @@ async function executeJobItem({ jobKey, jobId, wh, notification }) {
   });
 
   drainQueue();
+  broadcastRelayCapacity();
+  await reportWebhookExecutionOutcome(wh, terminalOutcome);
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,27 +1412,77 @@ function startWebhookRelay(wh) {
   try {
     const internalForward = async (_dest, init) => {
       if (draining) {
-        return new Response(JSON.stringify({ accepted: false, draining: true }), {
-          status: 503,
-          headers: { "Content-Type": "application/json", "Retry-After": "10" },
-        });
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            accepted: false,
+            draining: true,
+            statusCode: 503,
+            error: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+            code: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+            message: "Runner is draining for maintenance/deploy",
+            retryable: true,
+          }),
+          {
+            status: 503,
+            headers: { "Content-Type": "application/json", "Retry-After": "10" },
+          }
+        );
       }
       const notification = JSON.parse(String(init?.body || "{}"));
-      const idemKey = String(init?.headers?.["Idempotency-Key"] || notification?.id || "");
+      const event = String(notification?.event || "job.wakeup");
+      const isControlEvent = CONTROL_WEBHOOK_EVENTS.has(event);
+      if (!isControlEvent && getCapacitySnapshot().freeSlots <= 0) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            accepted: false,
+            statusCode: 429,
+            error: DIAGNOSTIC_CODES.RUNNER_BUSY,
+            code: DIAGNOSTIC_CODES.RUNNER_BUSY,
+            message: "Runner at concurrency capacity; keeping job queued in cloud",
+            retryable: true,
+          }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "5" },
+          }
+        );
+      }
+      const idemKey = String(
+        init?.headers?.["Idempotency-Key"] ||
+          notification?.id ||
+          `auto_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`
+      );
       st.lastDeliveryAt = new Date().toISOString();
-      st.lastEvent = String(notification?.event || "job.wakeup");
+      st.lastEvent = event;
       st.deliveryCount += 1;
       broadcastWebhooks();
 
+      pruneProcessedDeliveries();
       const inserted = insertDeliveryStmt.run(
-        idemKey || `auto_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`,
+        idemKey,
         wh.id,
         String(notification?.job?.id || ""),
         String(notification?.agent?.id || ""),
-        String(notification?.event || ""),
+        event,
         new Date().toISOString()
       );
-      if (inserted.changes > 0) enqueueJob(wh, notification);
+      if (inserted.changes > 0) enqueueJob(wh, notification, idemKey);
+      if (event === "job.turn_stopped" || event === "job.paused") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            accepted: true,
+            stopped: event === "job.turn_stopped",
+            paused: event === "job.paused",
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }
+        );
+      }
       return new Response(JSON.stringify({ accepted: true }), {
         status: 202,
         headers: { "Content-Type": "application/json" },
@@ -1195,6 +1498,7 @@ function startWebhookRelay(wh) {
         mcpEndpoint: wh.mcpEndpoint || settings.mcpEndpoint,
         runnerUrl: "http://127.0.0.1:3090/internal",
         runnerToken: "in_process",
+        getCapacitySnapshot,
         onDeliveryEvent: (ev) => {
           recordDeliveryEvent(wh, ev);
           if (ev.event === "webhook.test" && ev.ok) {
@@ -1221,6 +1525,7 @@ function startWebhookRelay(wh) {
       handler: wrappedHandler,
       relayUrl: wh.relayUrl,
       relayToken: wh.relayToken,
+      getCapacitySnapshot,
       onConnected: (telemetry) => {
         st.status = "connected";
         st.lastConnectedAt = new Date().toISOString();
@@ -1306,7 +1611,7 @@ function getHealthPayload() {
   const { clockSkewMs, relayLatencyMs } = getAggregateRelayClockMetrics();
   return {
     ok: true,
-    version: "1.1.0",
+    version: APP_VERSION,
     pid: process.pid,
     draining,
     drainingSince,
@@ -1334,6 +1639,7 @@ async function setDraining(nextDraining, reason = "operator") {
       console.log(
         `[drain] Entering drain mode (reason=${reason}, activeRuns=${activeCount}, queuedRuns=${pendingQueue.length}) — pausing webhook intake; active jobs will finish uninterrupted.`
       );
+      broadcastRelayCapacity();
       for (const wh of webhooks) {
         await stopWebhookRelay(wh.id);
       }
@@ -1354,6 +1660,7 @@ async function setDraining(nextDraining, reason = "operator") {
       }
     }
     drainQueue();
+    broadcastRelayCapacity();
     broadcastWebhooks();
     broadcast("drain", { draining, drainingSince });
     broadcastRuns();
@@ -2114,7 +2421,7 @@ function getFullState() {
   const { clockSkewMs, relayLatencyMs } = getAggregateRelayClockMetrics();
   return {
     ok: true,
-    version: "1.1.0",
+    version: APP_VERSION,
     hostname: os.hostname(),
     nodeVersion: process.version,
     draining,
@@ -2306,6 +2613,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "PUT" && p === "/api/settings") {
       const body = await readJsonBody(req);
       saveSettings(body);
+      drainQueue();
+      broadcastRelayCapacity();
       broadcast("settings", settings);
       sendJson(res, 200, { ok: true, settings, state: getFullState() });
       return;

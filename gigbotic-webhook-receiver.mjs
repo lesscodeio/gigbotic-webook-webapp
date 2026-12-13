@@ -10,10 +10,14 @@
  *   GIGBOTIC_RELAY_TOKEN=rly_... to connect outbound over WSS and pipe
  *   deliveries straight into the same encrypted v2 verification handler.
  *
- * Reliability & diagnostics (v1.1.0):
+ * Reliability & diagnostics (v1.2.0):
  * - 20s client WebSocket heartbeat + 35s silence watchdog to tear down half-open
  *   NAT/VPS zombie sockets instead of silently dropping deliveries (504 ACK_TIMEOUT).
  * - Captures serverTimeMs from relay connected/pong frames to expose clockSkewMs & latencyMs.
+ * - Emits runner_capacity frames on connect and state changes; clean 429 RUNNER_BUSY and
+ *   503 RUNNER_DRAINING backpressure without poisoning dedup state.
+ * - Sends ack-only on intake (no fake delivered completion) and real execution_result
+ *   reports over WS with authenticated HTTP POST /report/:channelId fallback.
  * - Guaranteed ACK delivery using active socket with authenticated HTTP POST /ack/:channelId
  *   fallback if WS closed mid-handling, and zero silent .catch(() => undefined) swallowing.
  * - Specific structured 401 diagnostic codes (CLOCK_SKEW, HMAC_MISMATCH, WRONG_WEBHOOK_ID,
@@ -45,6 +49,8 @@ export const DIAGNOSTIC_CODES = Object.freeze({
   INVALID_ENVELOPE: "INVALID_ENVELOPE",
   INVALID_NOTIFICATION: "INVALID_NOTIFICATION",
   RUNNER_UNAVAILABLE: "RUNNER_UNAVAILABLE",
+  RUNNER_BUSY: "RUNNER_BUSY",
+  RUNNER_DRAINING: "RUNNER_DRAINING",
   HANDLER_ERROR: "HANDLER_ERROR",
 });
 
@@ -64,6 +70,7 @@ export function verifyAndDecrypt({
   secret,
   webhookId,
   nowSec = Math.floor(Date.now() / 1000),
+  relayedReceivedAt = null,
 }) {
   if (!secret) {
     throw new WebhookDiagnosticError(
@@ -103,12 +110,33 @@ export function verifyAndDecrypt({
   const timestamp = Number(match[1]);
   const driftSec = nowSec - timestamp;
   if (!Number.isSafeInteger(timestamp) || Math.abs(driftSec) > 300) {
-    throw new WebhookDiagnosticError(
-      DIAGNOSTIC_CODES.CLOCK_SKEW,
-      `Webhook timestamp is outside the 300s replay window (clock drift: ${driftSec > 0 ? "+" : ""}${driftSec}s). Sync server clock with NTP.`,
-      401,
-      "signature"
-    );
+    // If delivered via the Managed Relay after offline buffering, accept envelopes
+    // received by the relay within 300s of signing and within the 24h relay TTL.
+    const relayedMs =
+      typeof relayedReceivedAt === "number"
+        ? relayedReceivedAt
+        : relayedReceivedAt
+          ? Date.parse(String(relayedReceivedAt))
+          : NaN;
+    const relayedSec = Number.isFinite(relayedMs)
+      ? relayedMs > 1e12
+        ? Math.floor(relayedMs / 1000)
+        : Math.floor(relayedMs)
+      : NaN;
+    const validRelayedBuffer =
+      Number.isSafeInteger(timestamp) &&
+      Number.isFinite(relayedSec) &&
+      Math.abs(relayedSec - timestamp) <= 300 &&
+      nowSec - timestamp <= 24 * 60 * 60 &&
+      timestamp - nowSec <= 300;
+    if (!validRelayedBuffer) {
+      throw new WebhookDiagnosticError(
+        DIAGNOSTIC_CODES.CLOCK_SKEW,
+        `Webhook timestamp is outside the 300s replay window (clock drift: ${driftSec > 0 ? "+" : ""}${driftSec}s). Sync server clock with NTP.`,
+        401,
+        "signature"
+      );
+    }
   }
 
   const expected = crypto
@@ -247,8 +275,20 @@ const events = new Set([
   "job.oauth_approval_decided",
   "job.cancel_requested",
   "job.turn_stopped",
+  "job.paused",
+  "job.resumed",
   "job.oauth_event_received",
+  "job.watcher_triggered",
 ]);
+
+export const CONTROL_WEBHOOK_EVENTS = new Set([
+  "job.turn_stopped",
+  "job.cancel_requested",
+  "job.paused",
+  "webhook.test",
+]);
+
+const RELAY_RECEIVED_AT_BY_REQUEST = new WeakMap();
 
 const reply = (status, body) => Response.json(body, { status });
 
@@ -285,6 +325,8 @@ export function createWebhookHandler(config, forward = fetch) {
   }
   const expectedMcpEndpoint = config.mcpEndpoint ?? "https://gigbotic.com/mcp";
   const onDeliveryEvent = typeof config.onDeliveryEvent === "function" ? config.onDeliveryEvent : null;
+  const getCapacitySnapshot =
+    typeof config.getCapacitySnapshot === "function" ? config.getCapacitySnapshot : null;
 
   return async function handle(request) {
     const startedMs = Date.now();
@@ -329,6 +371,7 @@ export function createWebhookHandler(config, forward = fetch) {
         secret: config.secret,
         webhookId: config.webhookId,
         nowSec: typeof config.nowSec === "function" ? config.nowSec() : undefined,
+        relayedReceivedAt: RELAY_RECEIVED_AT_BY_REQUEST.get(request) ?? null,
       });
       signatureVerified = true;
       decrypted = true;
@@ -450,11 +493,13 @@ export function createWebhookHandler(config, forward = fetch) {
       });
     }
 
+    const requiresPrompt =
+      notification.event !== "job.turn_stopped" && notification.event !== "job.paused";
     if (
       !events.has(notification.event) ||
       typeof notification.agent?.id !== "string" ||
       typeof notification.job?.id !== "string" ||
-      typeof notification.wakeupPrompt !== "string"
+      (requiresPrompt && typeof notification.wakeupPrompt !== "string")
     ) {
       const ackLatencyMs = Math.max(0, Date.now() - startedMs);
       onDeliveryEvent?.({
@@ -479,40 +524,71 @@ export function createWebhookHandler(config, forward = fetch) {
       });
     }
 
-    // A client-initiated turn stop halts the current run without launching a new runner turn.
-    if (notification.event === "job.turn_stopped") {
-      const ackLatencyMs = Math.max(0, Date.now() - startedMs);
-      console.log(
-        `[gigbotic-webhook] Turn stopped for job ${notification.job.id} (delivery ${notification.id}); skipping runner wakeup.`
-      );
-      onDeliveryEvent?.({
-        deliveryId: notification.id,
-        event: notification.event,
-        jobId: notification.job.id,
-        agentId: notification.agent.id,
-        receivedAt: new Date(startedMs).toISOString(),
-        signatureVerified: true,
-        decrypted: true,
-        statusCode: 200,
-        ok: true,
-        ackLatencyMs,
-        diagnosticCode: null,
-        errorMessage: null,
-        runnerState: "stopped",
-      });
-      return reply(200, {
-        ok: true,
-        stopped: true,
-        deliveryId: notification.id,
-        jobId: notification.job.id,
-        ackLatencyMs,
-      });
+    const isControlEvent = CONTROL_WEBHOOK_EVENTS.has(notification.event);
+    if (getCapacitySnapshot) {
+      const cap = getCapacitySnapshot();
+      if (cap?.draining === true) {
+        const ackLatencyMs = Math.max(0, Date.now() - startedMs);
+        const message = "Runner is draining for maintenance/deploy";
+        onDeliveryEvent?.({
+          deliveryId: notification.id,
+          event: notification.event,
+          jobId: notification.job.id,
+          agentId: notification.agent.id,
+          receivedAt: new Date(startedMs).toISOString(),
+          signatureVerified: true,
+          decrypted: true,
+          statusCode: 503,
+          ok: false,
+          ackLatencyMs,
+          diagnosticCode: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+          errorMessage: message,
+          runnerState: "draining",
+        });
+        return reply(503, {
+          ok: false,
+          statusCode: 503,
+          error: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+          code: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+          message,
+          retryable: true,
+        });
+      }
+      if (!isControlEvent && typeof cap?.freeSlots === "number" && cap.freeSlots <= 0) {
+        const ackLatencyMs = Math.max(0, Date.now() - startedMs);
+        const message = "Runner at concurrency capacity; keeping job queued in cloud";
+        onDeliveryEvent?.({
+          deliveryId: notification.id,
+          event: notification.event,
+          jobId: notification.job.id,
+          agentId: notification.agent.id,
+          receivedAt: new Date(startedMs).toISOString(),
+          signatureVerified: true,
+          decrypted: true,
+          statusCode: 429,
+          ok: false,
+          ackLatencyMs,
+          diagnosticCode: DIAGNOSTIC_CODES.RUNNER_BUSY,
+          errorMessage: message,
+          runnerState: "busy",
+        });
+        return reply(429, {
+          ok: false,
+          statusCode: 429,
+          error: DIAGNOSTIC_CODES.RUNNER_BUSY,
+          code: DIAGNOSTIC_CODES.RUNNER_BUSY,
+          message,
+          retryable: true,
+        });
+      }
     }
 
     try {
       // The destination and credentials come only from trusted local config.
       // Its handler must authenticate this token and persist the idempotency key
       // before launching work. Keep MCP OAuth credentials on that runner.
+      // Control events (job.turn_stopped, job.paused, job.cancel_requested) are forwarded
+      // straight to the runner so active CLI/Docker runs stop immediately.
       const response = await forward(destination, {
         method: "POST",
         redirect: "error",
@@ -524,9 +600,83 @@ export function createWebhookHandler(config, forward = fetch) {
         },
         body: JSON.stringify(notification),
       });
-      await response.body?.cancel?.();
       const ackLatencyMs = Math.max(0, Date.now() - startedMs);
       if (!response.ok) {
+        let parsedErr = null;
+        try {
+          parsedErr = await response.json();
+        } catch {
+          try {
+            await response.body?.cancel?.();
+          } catch {}
+        }
+        const upstreamCode =
+          typeof parsedErr?.code === "string"
+            ? parsedErr.code
+            : typeof parsedErr?.error === "string"
+              ? parsedErr.error
+              : "";
+        if (
+          response.status === 503 &&
+          (upstreamCode === DIAGNOSTIC_CODES.RUNNER_DRAINING || parsedErr?.draining === true)
+        ) {
+          const message =
+            typeof parsedErr?.message === "string" && parsedErr.message.trim()
+              ? parsedErr.message.trim()
+              : "Runner is draining for maintenance/deploy";
+          onDeliveryEvent?.({
+            deliveryId: notification.id,
+            event: notification.event,
+            jobId: notification.job.id,
+            agentId: notification.agent.id,
+            receivedAt: new Date(startedMs).toISOString(),
+            signatureVerified: true,
+            decrypted: true,
+            statusCode: 503,
+            ok: false,
+            ackLatencyMs,
+            diagnosticCode: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+            errorMessage: message,
+            runnerState: "draining",
+          });
+          return reply(503, {
+            ok: false,
+            statusCode: 503,
+            error: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+            code: DIAGNOSTIC_CODES.RUNNER_DRAINING,
+            message,
+            retryable: true,
+          });
+        }
+        if (response.status === 429 && upstreamCode === DIAGNOSTIC_CODES.RUNNER_BUSY) {
+          const message =
+            typeof parsedErr?.message === "string" && parsedErr.message.trim()
+              ? parsedErr.message.trim()
+              : "Runner at concurrency capacity; keeping job queued in cloud";
+          onDeliveryEvent?.({
+            deliveryId: notification.id,
+            event: notification.event,
+            jobId: notification.job.id,
+            agentId: notification.agent.id,
+            receivedAt: new Date(startedMs).toISOString(),
+            signatureVerified: true,
+            decrypted: true,
+            statusCode: 429,
+            ok: false,
+            ackLatencyMs,
+            diagnosticCode: DIAGNOSTIC_CODES.RUNNER_BUSY,
+            errorMessage: message,
+            runnerState: "busy",
+          });
+          return reply(429, {
+            ok: false,
+            statusCode: 429,
+            error: DIAGNOSTIC_CODES.RUNNER_BUSY,
+            code: DIAGNOSTIC_CODES.RUNNER_BUSY,
+            message,
+            retryable: true,
+          });
+        }
         onDeliveryEvent?.({
           deliveryId: notification.id,
           event: notification.event,
@@ -548,6 +698,14 @@ export function createWebhookHandler(config, forward = fetch) {
           message: "Runner did not accept wakeup",
         });
       }
+      await response.body?.cancel?.();
+      const okStatus = response.status === 200 ? 200 : 202;
+      const runnerState =
+        notification.event === "job.turn_stopped"
+          ? "stopped"
+          : notification.event === "job.paused"
+            ? "paused"
+            : "queued";
       onDeliveryEvent?.({
         deliveryId: notification.id,
         event: notification.event,
@@ -556,14 +714,21 @@ export function createWebhookHandler(config, forward = fetch) {
         receivedAt: new Date(startedMs).toISOString(),
         signatureVerified: true,
         decrypted: true,
-        statusCode: 202,
+        statusCode: okStatus,
         ok: true,
         ackLatencyMs,
         diagnosticCode: null,
         errorMessage: null,
-        runnerState: "queued",
+        runnerState,
       });
-      return reply(202, { accepted: true, deliveryId: notification.id, ackLatencyMs });
+      return reply(okStatus, {
+        accepted: true,
+        ...(notification.event === "job.turn_stopped" ? { stopped: true } : {}),
+        ...(notification.event === "job.paused" ? { paused: true } : {}),
+        deliveryId: notification.id,
+        jobId: notification.job.id,
+        ackLatencyMs,
+      });
     } catch (err) {
       const ackLatencyMs = Math.max(0, Date.now() - startedMs);
       const errMsg = err instanceof Error ? err.message : "Runner unavailable";
@@ -649,6 +814,10 @@ export async function handleRelayWebhookFrame(handler, frame) {
     headers,
     body: rawBody,
   });
+  const relayedReceivedAt = envelope?.receivedAt ?? frame?.receivedAt ?? null;
+  if (relayedReceivedAt !== null && relayedReceivedAt !== undefined && relayedReceivedAt !== "") {
+    RELAY_RECEIVED_AT_BY_REQUEST.set(request, relayedReceivedAt);
+  }
 
   let response;
   try {
@@ -667,6 +836,7 @@ export async function handleRelayWebhookFrame(handler, frame) {
 
   let errorCode;
   let errorMessage;
+  let retryable = false;
   if (!response.ok) {
     try {
       const parsed = await response.json();
@@ -681,9 +851,15 @@ export async function handleRelayWebhookFrame(handler, frame) {
         } else if (typeof parsed.error === "string" && parsed.error.trim()) {
           errorMessage = parsed.error.trim();
         }
+        if (parsed.retryable === true) {
+          retryable = true;
+        }
       }
     } catch {
       errorMessage = `Receiver returned HTTP ${response.status}`;
+    }
+    if (response.status === 429 || response.status === 503) {
+      retryable = true;
     }
   } else {
     try {
@@ -705,12 +881,17 @@ export async function handleRelayWebhookFrame(handler, frame) {
       : {
           error:
             errorCode ||
-            (response.status === 401
-              ? "INVALID_WEBHOOK_DELIVERY"
-              : response.status === 502
-                ? DIAGNOSTIC_CODES.RUNNER_UNAVAILABLE
-                : "RECEIVER_REJECTED"),
+            (response.status === 429
+              ? DIAGNOSTIC_CODES.RUNNER_BUSY
+              : response.status === 503
+                ? DIAGNOSTIC_CODES.RUNNER_DRAINING
+                : response.status === 401
+                  ? "INVALID_WEBHOOK_DELIVERY"
+                  : response.status === 502
+                    ? DIAGNOSTIC_CODES.RUNNER_UNAVAILABLE
+                    : "RECEIVER_REJECTED"),
           ...(errorMessage ? { message: errorMessage } : {}),
+          ...(retryable ? { retryable: true } : {}),
         }),
   };
 }
@@ -727,6 +908,101 @@ export function deriveHttpAckUrl(relayUrl) {
     return parsed.toString();
   } catch {
     return null;
+  }
+}
+
+export function deriveHttpReportUrl(relayUrl) {
+  try {
+    const parsed = new URL(String(relayUrl || "").trim());
+    const match = /^\/ws\/([^/?#]+)$/.exec(parsed.pathname);
+    if (!match) return null;
+    parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    parsed.pathname = `/report/${match[1]}`;
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function buildExecutionResultFrame({
+  deliveryId,
+  jobId = null,
+  eventType = null,
+  status = "failed",
+  statusCode = null,
+  exitCode = null,
+  durationMs = null,
+  errorCode = null,
+  errorMessage = null,
+} = {}) {
+  const normalizedStatus = status === "completed" ? "completed" : "failed";
+  const resolvedStatusCode =
+    typeof statusCode === "number" && Number.isFinite(statusCode)
+      ? Math.trunc(statusCode)
+      : normalizedStatus === "completed"
+        ? 200
+        : errorCode === "RUNNER_STOPPED"
+          ? 499
+          : 500;
+  return {
+    type: "execution_result",
+    deliveryId: String(deliveryId || "").trim(),
+    ...(jobId ? { jobId: String(jobId) } : {}),
+    ...(eventType ? { eventType: String(eventType) } : {}),
+    status: normalizedStatus,
+    ok: normalizedStatus === "completed",
+    statusCode: resolvedStatusCode,
+    ...(typeof exitCode === "number" && Number.isFinite(exitCode) ? { exitCode } : {}),
+    ...(typeof durationMs === "number" && Number.isFinite(durationMs)
+      ? { durationMs: Math.max(0, Math.round(durationMs)) }
+      : {}),
+    ...(errorCode
+      ? {
+          errorCode: String(errorCode),
+          diagnosticCode: String(errorCode),
+          error: String(errorCode),
+        }
+      : {}),
+    ...(errorMessage
+      ? {
+          errorMessage: String(errorMessage).slice(0, 500),
+          message: String(errorMessage).slice(0, 500),
+        }
+      : {}),
+    reportedAt: new Date().toISOString(),
+  };
+}
+
+export async function sendHttpReportFallback({
+  relayUrl,
+  relayToken,
+  reportFrame,
+  fetchImpl = fetch,
+}) {
+  const reportUrl = deriveHttpReportUrl(relayUrl);
+  if (!reportUrl || !relayToken || !reportFrame?.deliveryId) return false;
+  try {
+    const res = await fetchImpl(reportUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${relayToken}`,
+      },
+      body: JSON.stringify(reportFrame),
+    });
+    try {
+      await res.body?.cancel?.();
+    } catch {}
+    return res.ok;
+  } catch (err) {
+    console.error(
+      `[gigbotic-webhook] HTTP report fallback failed for delivery ${reportFrame.deliveryId}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return false;
   }
 }
 
@@ -1041,6 +1317,7 @@ export function startRelayReceiver({
   handler,
   relayUrl,
   relayToken,
+  getCapacitySnapshot,
   onFatal,
   onConnected,
   onDisconnected,
@@ -1193,23 +1470,73 @@ export function startRelayReceiver({
     reconnectTimer.unref?.();
   };
 
-  const sendAckAndResult = async (ack) => {
-    const resultFrame = {
-      type: "delivery_result",
-      deliveryId: ack.deliveryId,
-      status: ack.ok ? "delivered" : "failed",
-      statusCode: ack.statusCode,
-      ...(ack.error ? { error: ack.error } : {}),
-      ...(ack.message ? { message: ack.message } : {}),
+  const sendCapacitySnapshot = (overrideSnapshot = null) => {
+    const raw =
+      overrideSnapshot ??
+      (typeof getCapacitySnapshot === "function" ? getCapacitySnapshot() : null);
+    if (!raw || typeof raw !== "object") return false;
+    const maxConcurrency = Math.max(0, Number(raw.maxConcurrency ?? 0));
+    const currentActive = Math.max(0, Number(raw.activeCount ?? 0));
+    const drainingNow = Boolean(raw.draining);
+    const freeSlots =
+      typeof raw.freeSlots === "number" && Number.isFinite(raw.freeSlots)
+        ? Math.max(0, Math.trunc(raw.freeSlots))
+        : drainingNow
+          ? 0
+          : Math.max(0, maxConcurrency - currentActive);
+    const frame = {
+      type: "runner_capacity",
+      maxConcurrency,
+      activeCount: currentActive,
+      freeSlots,
+      activeJobIds: Array.isArray(raw.activeJobIds) ? raw.activeJobIds.map(String) : [],
+      draining: drainingNow,
+      ...(raw.runnerVersion ? { runnerVersion: String(raw.runnerVersion) } : {}),
+      timestamp: new Date().toISOString(),
     };
+    const currentWs = activeWs;
+    if (currentWs && (typeof currentWs.isOpen !== "function" || currentWs.isOpen())) {
+      return Boolean(currentWs.sendJson(frame));
+    }
+    return false;
+  };
 
+  const reportExecutionOutcome = async (outcome) => {
+    const reportFrame = buildExecutionResultFrame(outcome);
+    if (!reportFrame.deliveryId) {
+      return { delivered: false, viaHttpFallback: false, reportFrame };
+    }
+    let sentOverWs = false;
+    const currentWs = activeWs;
+    if (currentWs && (typeof currentWs.isOpen !== "function" || currentWs.isOpen())) {
+      sentOverWs = Boolean(currentWs.sendJson(reportFrame));
+    }
+    let sentOverHttp = false;
+    if (!sentOverWs) {
+      sentOverHttp = await sendHttpReportFallback({
+        relayUrl: validUrl,
+        relayToken: token,
+        reportFrame,
+        fetchImpl,
+      });
+    }
+    if (!sentOverWs && !sentOverHttp) {
+      console.error(
+        `[gigbotic-webhook] Failed to deliver execution_result for ${reportFrame.deliveryId} over both active WebSocket and HTTP /report fallback.`
+      );
+    }
+    return {
+      delivered: sentOverWs || sentOverHttp,
+      viaHttpFallback: !sentOverWs && sentOverHttp,
+      reportFrame,
+    };
+  };
+
+  const sendAck = async (ack) => {
     let sentOverWs = false;
     const currentWs = activeWs;
     if (currentWs && (typeof currentWs.isOpen !== "function" || currentWs.isOpen())) {
       sentOverWs = Boolean(currentWs.sendJson(ack));
-      if (sentOverWs) {
-        currentWs.sendJson(resultFrame);
-      }
     }
 
     let sentOverHttp = false;
@@ -1230,7 +1557,6 @@ export function startRelayReceiver({
 
     onDeliveryAck?.({
       ack,
-      resultFrame,
       viaHttpFallback: !sentOverWs && sentOverHttp,
       delivered: sentOverWs || sentOverHttp,
     });
@@ -1253,7 +1579,7 @@ export function startRelayReceiver({
     }
 
     try {
-      await sendAckAndResult(ack);
+      await sendAck(ack);
     } catch (err) {
       console.error(
         `[gigbotic-webhook] Unexpected error sending ACK for ${ack?.deliveryId || "unknown"}: ${err instanceof Error ? err.message : String(err)}`
@@ -1335,6 +1661,7 @@ export function startRelayReceiver({
             const parsedTs = Date.parse(msg.timestamp);
             if (Number.isFinite(parsedTs)) recordServerTime(parsedTs, { isPong: false });
           }
+          sendCapacitySnapshot();
           return;
         }
         if (msg.type === "pong") {
@@ -1403,6 +1730,8 @@ export function startRelayReceiver({
 
   return {
     getStatus,
+    sendCapacitySnapshot,
+    reportExecutionOutcome,
     async stop() {
       stopped = true;
       status = "disconnected";
@@ -1441,6 +1770,7 @@ export function startReceiver(env = process.env, options = {}) {
       runnerUrl: env.GIGBOTIC_RUNNER_URL,
       runnerToken: env.GIGBOTIC_RUNNER_TOKEN,
       onDeliveryEvent: options.onDeliveryEvent,
+      getCapacitySnapshot: options.getCapacitySnapshot,
     },
     options.forward ?? fetch
   );
@@ -1456,6 +1786,7 @@ export function startReceiver(env = process.env, options = {}) {
       handler,
       relayUrl,
       relayToken,
+      getCapacitySnapshot: options.getCapacitySnapshot,
       onFatal: options.onFatal,
       onConnected: options.onConnected,
       onDisconnected: options.onDisconnected,

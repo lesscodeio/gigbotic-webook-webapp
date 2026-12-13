@@ -61,7 +61,7 @@ const CONCURRENCY_OPTIONS = [
 ];
 
 const state = {
-  version: "1.1.0",
+  version: "1.2.0",
   webhooks: [],
   deliveries: [],
   selectedDeliveryRowId: null,

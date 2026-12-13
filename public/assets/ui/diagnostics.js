@@ -152,6 +152,16 @@ const DIAGNOSTIC_HINTS = {
     hint: "The local runner rejected the wakeup (e.g., server draining or runner error). Check console status and server logs.",
     tone: "danger",
   },
+  RUNNER_BUSY: {
+    title: "Runner At Concurrency Capacity",
+    hint: "All local concurrency slots are occupied; the job stays safely queued in Gigbotic cloud and will dispatch automatically as soon as a slot frees up.",
+    tone: "warning",
+  },
+  RUNNER_DRAINING: {
+    title: "Runner Draining For Maintenance",
+    hint: "This server is draining for maintenance or deployment; the job stays safely queued in Gigbotic cloud until intake resumes.",
+    tone: "warning",
+  },
   HANDLER_ERROR: {
     title: "Unhandled Receiver Exception",
     hint: "An unexpected exception occurred while handling the webhook. Check server logs (`pm2 logs gigbotic-managed-relay`).",
@@ -198,7 +208,7 @@ export function scrubDiagnosticSecrets(text) {
   return out;
 }
 
-export function buildRedactedDiagnosticReport({ delivery = null, webhook = null, doctor = null, appVersion = "1.1.0" } = {}) {
+export function buildRedactedDiagnosticReport({ delivery = null, webhook = null, doctor = null, appVersion = "1.2.0" } = {}) {
   const lines = [
     `# Gigbotic Webhook Webapp Diagnostic Report (v${appVersion})`,
     `Generated: ${new Date().toISOString()}`,
