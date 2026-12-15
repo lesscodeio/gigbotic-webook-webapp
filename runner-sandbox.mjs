@@ -47,10 +47,21 @@ const NETWORK_RANK = {
 };
 
 const MAX_INLINE_SYSTEM_CORE_FILES_BYTES = 48 * 1024;
+const MAX_INLINE_PLATFORM_FILE_BYTES = 20 * 1024;
 const IS_WIN = process.platform === "win32";
 
 function sha256Hex(input) {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function truncateUtf8(str, maxBytes) {
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes) return str;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
 }
 
 function safeIdSegment(raw, fallback = "unknown") {
@@ -381,6 +392,22 @@ export function loadVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, ex
       });
     }
 
+    const platformFiles = [];
+    const rawPlatformMeta = Array.isArray(manifestDoc.platform_files) ? manifestDoc.platform_files : [];
+    for (const pf of rawPlatformMeta) {
+      const relPath = validateSafePlatformFilePath(pf?.path);
+      if (!relPath) return null;
+      const diskPath = path.join(bundleDir, "platform-files", relPath);
+      if (!fs.existsSync(diskPath)) return null;
+      const content = fs.readFileSync(diskPath, "utf8");
+      if (pf.sha256 && sha256Hex(content) !== pf.sha256) return null;
+      platformFiles.push({
+        ...pf,
+        path: relPath,
+        content,
+      });
+    }
+
     return {
       bundleHash: expectedBundleHash,
       agentVersion: Number(manifestDoc.agent_version ?? agentVersion) || 1,
@@ -388,7 +415,11 @@ export function loadVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, ex
       cacheToken: typeof manifestDoc.core_files_cache_token === "string" ? manifestDoc.core_files_cache_token : null,
       manifest: manifestEntries,
       files,
+      platformFiles,
+      platformFilesSha256:
+        typeof manifestDoc.platform_files_sha256 === "string" ? manifestDoc.platform_files_sha256 : null,
       cacheDir: path.join(bundleDir, "files"),
+      platformCacheDir: platformFiles.length > 0 ? path.join(bundleDir, "platform-files") : null,
       fromCache: true,
     };
   } catch {
@@ -406,6 +437,79 @@ export function sanitizeCoreFileRelPath(rawPath) {
   return normalized;
 }
 
+function validateSafePlatformFilePath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\") || trimmed.startsWith("/")) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (!normalized || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+function verifyAndNormalizePlatformFiles(rawPlatformFiles, expectedPlatformFilesSha256 = null) {
+  if (!Array.isArray(rawPlatformFiles) || rawPlatformFiles.length === 0) {
+    return [];
+  }
+  const verified = [];
+  for (const pf of rawPlatformFiles) {
+    if (!pf || typeof pf !== "object") {
+      throw new Error("CORE_FILES_PREFETCH_FAILED: Invalid platform file entry.");
+    }
+    const relPath = validateSafePlatformFilePath(pf.path);
+    if (!relPath) {
+      throw new Error(`CORE_FILES_PREFETCH_FAILED: Unsafe platform file path '${String(pf.path ?? "")}'.`);
+    }
+    const content = String(pf.content ?? "");
+    const computedSha = sha256Hex(content);
+    if (pf.sha256 && computedSha !== String(pf.sha256)) {
+      throw new Error(`CORE_FILES_PREFETCH_FAILED: SHA-256 mismatch on platform file '${relPath}'.`);
+    }
+    verified.push({
+      ...pf,
+      path: relPath,
+      file_kind: pf.file_kind || "platform_guide",
+      is_platform_managed: true,
+      read_only: true,
+      load_policy: pf.load_policy || "always",
+      mime_type: pf.mime_type || "text/markdown",
+      sha256: pf.sha256 ? String(pf.sha256) : computedSha,
+      size_bytes: Number.isFinite(Number(pf.size_bytes)) ? Number(pf.size_bytes) : Buffer.byteLength(content, "utf8"),
+      content,
+    });
+  }
+  const expectedSha =
+    typeof expectedPlatformFilesSha256 === "string" && expectedPlatformFilesSha256.trim()
+      ? expectedPlatformFilesSha256.trim()
+      : null;
+  if (expectedSha && verified.length === 1 && verified[0].sha256 !== expectedSha) {
+    throw new Error(
+      `CORE_FILES_PREFETCH_FAILED: Platform files SHA-256 mismatch (expected ${expectedSha}, computed ${verified[0].sha256}).`
+    );
+  }
+  return verified;
+}
+
+function resolvePlatformFilesSha256(rawSha, verifiedPlatformFiles) {
+  if (typeof rawSha === "string" && rawSha.trim()) {
+    return rawSha.trim();
+  }
+  if (!Array.isArray(verifiedPlatformFiles) || verifiedPlatformFiles.length === 0) {
+    return null;
+  }
+  if (verifiedPlatformFiles.length === 1) {
+    return verifiedPlatformFiles[0].sha256 || sha256Hex(String(verifiedPlatformFiles[0].content ?? ""));
+  }
+  return computeBundleSha256(verifiedPlatformFiles);
+}
+
 function saveVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, data) {
   if (!cacheRoot || !agentId || !data?.bundle_hash) return null;
   const bundleDir = path.join(
@@ -415,6 +519,7 @@ function saveVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, data) {
     safeIdSegment(data.bundle_hash, "bundle")
   );
   const filesRoot = path.join(bundleDir, "files");
+  const platformFilesRoot = path.join(bundleDir, "platform-files");
   makeTreeWritable(bundleDir);
   fs.mkdirSync(filesRoot, { recursive: true, mode: 0o700 });
 
@@ -426,6 +531,26 @@ function saveVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, data) {
     fs.writeFileSync(dst, String(f.content ?? ""), { encoding: "utf8", mode: 0o400 });
     safeChmod(dst, 0o400);
   }
+
+  const verifiedPlatformFiles = Array.isArray(data.platform_files) ? data.platform_files : [];
+  if (fs.existsSync(platformFilesRoot)) {
+    fs.rmSync(platformFilesRoot, { recursive: true, force: true });
+  }
+  const platformManifestEntries = [];
+  if (verifiedPlatformFiles.length > 0) {
+    fs.mkdirSync(platformFilesRoot, { recursive: true, mode: 0o700 });
+    for (const pf of verifiedPlatformFiles) {
+      const rel = validateSafePlatformFilePath(pf?.path);
+      if (!rel) continue;
+      const dst = path.join(platformFilesRoot, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(dst, String(pf.content ?? ""), { encoding: "utf8", mode: 0o400 });
+      safeChmod(dst, 0o400);
+      const { content: _omitContent, ...meta } = pf;
+      platformManifestEntries.push({ ...meta, path: rel });
+    }
+  }
+
   const manifestPath = path.join(bundleDir, "_manifest.json");
   fs.writeFileSync(
     manifestPath,
@@ -438,6 +563,9 @@ function saveVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, data) {
         core_files_cache_token:
           typeof data.core_files_cache_token === "string" ? data.core_files_cache_token : null,
         manifest: data.manifest ?? [],
+        platform_files_sha256:
+          typeof data.platform_files_sha256 === "string" ? data.platform_files_sha256 : null,
+        platform_files: platformManifestEntries,
       },
       null,
       2
@@ -445,7 +573,10 @@ function saveVerifiedCachedCoreFiles(cacheRoot, agentId, agentVersion, data) {
     { encoding: "utf8", mode: 0o400 }
   );
   safeChmod(manifestPath, 0o400);
-  return filesRoot;
+  return {
+    cacheDir: filesRoot,
+    platformCacheDir: platformManifestEntries.length > 0 ? platformFilesRoot : null,
+  };
 }
 
 function parseMcpToolResponse(rawText) {
@@ -520,7 +651,16 @@ export async function prefetchPinnedCoreFiles({
     if (required) {
       throw new Error("CORE_FILES_PREFETCH_FAILED: Missing jobMcpToken, agentId, or jobId for required cloud core files.");
     }
-    return { required: false, loaded: false, files: [], manifest: [], bundleHash: null, agentVersion: expectedVersion };
+    return {
+      required: false,
+      loaded: false,
+      files: [],
+      manifest: [],
+      platformFiles: [],
+      platformFilesSha256: null,
+      bundleHash: null,
+      agentVersion: expectedVersion,
+    };
   }
 
   const cached = expectedHash
@@ -562,7 +702,16 @@ export async function prefetchPinnedCoreFiles({
     if (required) {
       throw new Error(`CORE_FILES_PREFETCH_FAILED: Network error calling read_agent_core_files: ${err?.message || err}`);
     }
-    return { required: false, loaded: false, files: [], manifest: [], bundleHash: null, agentVersion: expectedVersion };
+    return {
+      required: false,
+      loaded: false,
+      files: [],
+      manifest: [],
+      platformFiles: [],
+      platformFilesSha256: null,
+      bundleHash: null,
+      agentVersion: expectedVersion,
+    };
   }
 
   const rawText = await res.text();
@@ -570,12 +719,29 @@ export async function prefetchPinnedCoreFiles({
     if (required) {
       throw new Error(`CORE_FILES_PREFETCH_FAILED: HTTP ${res.status} from read_agent_core_files: ${rawText.slice(0, 300)}`);
     }
-    return { required: false, loaded: false, files: [], manifest: [], bundleHash: null, agentVersion: expectedVersion };
+    return {
+      required: false,
+      loaded: false,
+      files: [],
+      manifest: [],
+      platformFiles: [],
+      platformFilesSha256: null,
+      bundleHash: null,
+      agentVersion: expectedVersion,
+    };
   }
 
   const data = parseMcpToolResponse(rawText);
+  const incomingPlatformFiles = verifyAndNormalizePlatformFiles(
+    data.platform_files,
+    data.platform_files_sha256
+  );
+  const incomingPlatformFilesSha256 = resolvePlatformFilesSha256(
+    data.platform_files_sha256,
+    incomingPlatformFiles
+  );
 
-  // Legacy 0-file agent
+  // Legacy 0-file agent (still receives verified platform_files such as GIGBOTIC_WORKROOM.md)
   if (!data.required && (!data.bundle_hash || (data.file_count ?? 0) === 0)) {
     return {
       required: false,
@@ -586,6 +752,8 @@ export async function prefetchPinnedCoreFiles({
       entrypointPath: null,
       manifest: [],
       files: [],
+      platformFiles: incomingPlatformFiles,
+      platformFilesSha256: incomingPlatformFilesSha256,
       fromCache: false,
     };
   }
@@ -597,6 +765,40 @@ export async function prefetchPinnedCoreFiles({
   }
 
   if (data.unchanged && cached) {
+    const hasFreshPlatformFiles = incomingPlatformFiles.length > 0;
+    const platformFiles = hasFreshPlatformFiles ? incomingPlatformFiles : cached.platformFiles || [];
+    const platformFilesSha256 = hasFreshPlatformFiles
+      ? incomingPlatformFilesSha256
+      : cached.platformFilesSha256 || null;
+    let platformCacheDir = cached.platformCacheDir || null;
+
+    const platformChanged =
+      hasFreshPlatformFiles &&
+      (platformFilesSha256 !== cached.platformFilesSha256 ||
+        (cached.platformFiles?.length || 0) !== platformFiles.length);
+
+    if (platformChanged && cacheRoot) {
+      const updatedCacheToken =
+        typeof data.cache_hint?.cache_token === "string"
+          ? data.cache_hint.cache_token
+          : typeof data.core_files_cache_token === "string"
+            ? data.core_files_cache_token
+            : cached.cacheToken;
+      const saved = saveVerifiedCachedCoreFiles(cacheRoot, agentId, cached.agentVersion, {
+        agent_version: cached.agentVersion,
+        bundle_hash: cached.bundleHash,
+        entrypoint_path: cached.entrypointPath,
+        core_files_cache_token: updatedCacheToken,
+        manifest: Array.isArray(data.manifest) && data.manifest.length > 0 ? data.manifest : cached.manifest,
+        files: cached.files,
+        platform_files: platformFiles,
+        platform_files_sha256: platformFilesSha256,
+      });
+      if (saved?.platformCacheDir) {
+        platformCacheDir = saved.platformCacheDir;
+      }
+    }
+
     return {
       required: true,
       loaded: true,
@@ -606,7 +808,10 @@ export async function prefetchPinnedCoreFiles({
       entrypointPath: cached.entrypointPath,
       manifest: Array.isArray(data.manifest) && data.manifest.length > 0 ? data.manifest : cached.manifest,
       files: cached.files,
+      platformFiles,
+      platformFilesSha256,
       cacheDir: cached.cacheDir,
+      platformCacheDir,
       fromCache: true,
     };
   }
@@ -650,9 +855,11 @@ export async function prefetchPinnedCoreFiles({
       : typeof data.core_files_cache_token === "string"
         ? data.core_files_cache_token
         : null;
-  const cacheDir = saveVerifiedCachedCoreFiles(cacheRoot, agentId, expectedVersion, {
+  const savedCache = saveVerifiedCachedCoreFiles(cacheRoot, agentId, expectedVersion, {
     ...data,
     files,
+    platform_files: incomingPlatformFiles,
+    platform_files_sha256: incomingPlatformFilesSha256,
     core_files_cache_token: cacheToken,
   });
   return {
@@ -664,7 +871,10 @@ export async function prefetchPinnedCoreFiles({
     entrypointPath: data.entrypoint_path || null,
     manifest,
     files,
-    cacheDir,
+    platformFiles: incomingPlatformFiles,
+    platformFilesSha256: incomingPlatformFilesSha256,
+    cacheDir: savedCache?.cacheDir || null,
+    platformCacheDir: savedCache?.platformCacheDir || null,
     fromCache: false,
   };
 }
@@ -706,6 +916,46 @@ export function buildAuthoritativeSystemPrompt({
       "- **Single-Job Isolation:** Only access Gigbotic MCP data for this exact `job_id`. Never reference other jobs or agents.",
     ].join("\n")
   );
+
+  if (Array.isArray(coreFiles?.platformFiles) && coreFiles.platformFiles.length > 0) {
+    const platformPaths = coreFiles.platformFiles
+      .map((pf) => String(pf?.path || "").trim())
+      .filter(Boolean);
+    const guideTitleSuffix =
+      platformPaths.length === 1
+        ? platformPaths[0]
+        : platformPaths.length > 1
+          ? platformPaths.join(", ")
+          : "GIGBOTIC_WORKROOM.md";
+    const header = [
+      `# GIGBOTIC PLATFORM WORKROOM GUIDE (${guideTitleSuffix})`,
+      "Platform-managed authoritative Workroom reference pre-loaded and verified by Gigbotic. Always follow these exact Workroom tabs, buttons, Vault collections, Connected Apps / approval flows, and routes — never invent or guess UI paths.",
+    ];
+    let usedBytes = 0;
+    const platformBlocks = [];
+    for (const pf of coreFiles.platformFiles) {
+      const relPath = String(pf?.path || "GIGBOTIC_WORKROOM.md").trim() || "GIGBOTIC_WORKROOM.md";
+      const content = String(pf?.content ?? "");
+      const byteLen = Buffer.byteLength(content, "utf8");
+      if (byteLen <= MAX_INLINE_PLATFORM_FILE_BYTES && usedBytes + byteLen <= MAX_INLINE_PLATFORM_FILE_BYTES) {
+        platformBlocks.push(
+          `## Platform File: ${relPath} (sha256:${pf?.sha256 || "verified"})\n\n${content}`
+        );
+        usedBytes += byteLen;
+      } else if (platformBlocks.length === 0 && byteLen > MAX_INLINE_PLATFORM_FILE_BYTES) {
+        const clipped = truncateUtf8(content, MAX_INLINE_PLATFORM_FILE_BYTES);
+        platformBlocks.push(
+          `## Platform File: ${relPath} (sha256:${pf?.sha256 || "verified"})\n\n${clipped}\n\n[Truncated in system prompt; read full read-only copy from workspace/${relPath}]`
+        );
+        usedBytes += MAX_INLINE_PLATFORM_FILE_BYTES;
+      } else {
+        platformBlocks.push(
+          `## Platform File: ${relPath} (read-only in workspace/${relPath}, sha256:${pf?.sha256 || "verified"})`
+        );
+      }
+    }
+    sections.push([...header, "", ...platformBlocks].join("\n\n"));
+  }
 
   if (coreFiles?.loaded && Array.isArray(coreFiles.files) && coreFiles.files.length > 0) {
     const header = [
@@ -1052,6 +1302,7 @@ export function prepareHardenedJobEnvironment({
   // Materialize read-only pinned core files (0444) into workDir
   const readOnlyBindMounts = [];
   const materializedCorePaths = [];
+  const materializedCreatorRelPaths = new Set();
 
   if (coreFiles?.loaded && Array.isArray(coreFiles.files) && coreFiles.files.length > 0) {
     for (const f of coreFiles.files) {
@@ -1063,6 +1314,7 @@ export function prepareHardenedJobEnvironment({
       fs.writeFileSync(dst, String(f.content ?? ""), { encoding: "utf8", mode: 0o444 });
       safeChmod(dst, 0o444);
       materializedCorePaths.push(dst);
+      materializedCreatorRelPaths.add(rel.toLowerCase());
       // Track cached read-only path for Docker `:ro` overlay mount
       const cachedSrc = coreFiles.cacheDir ? path.join(coreFiles.cacheDir, rel) : dst;
       readOnlyBindMounts.push({
@@ -1081,9 +1333,31 @@ export function prepareHardenedJobEnvironment({
           fs.copyFileSync(src, dst);
           safeChmod(dst, 0o444);
           materializedCorePaths.push(dst);
+          materializedCreatorRelPaths.add(staticFile.toLowerCase());
           readOnlyBindMounts.push({ hostPath: dst, containerPath: `/workspace/${staticFile}` });
         } catch {}
       }
+    }
+  }
+
+  // Materialize read-only platform-managed files (e.g. GIGBOTIC_WORKROOM.md, 0444)
+  // into workDir without ever overwriting any creator core file.
+  if (Array.isArray(coreFiles?.platformFiles) && coreFiles.platformFiles.length > 0) {
+    for (const pf of coreFiles.platformFiles) {
+      const rel = validateSafePlatformFilePath(pf?.path);
+      if (!rel) continue;
+      if (materializedCreatorRelPaths.has(rel.toLowerCase())) continue;
+      const dst = path.join(workDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 });
+      if (fs.existsSync(dst)) safeChmod(dst, 0o600);
+      fs.writeFileSync(dst, String(pf.content ?? ""), { encoding: "utf8", mode: 0o444 });
+      safeChmod(dst, 0o444);
+      materializedCorePaths.push(dst);
+      const cachedSrc = coreFiles.platformCacheDir ? path.join(coreFiles.platformCacheDir, rel) : dst;
+      readOnlyBindMounts.push({
+        hostPath: fs.existsSync(cachedSrc) ? cachedSrc : dst,
+        containerPath: `/workspace/${rel}`,
+      });
     }
   }
 

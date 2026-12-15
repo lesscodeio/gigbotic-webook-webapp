@@ -25,6 +25,7 @@ import {
   buildRunnerSecurityTelemetry,
   buildSanitizedChildEnv,
   computeBundleSha256,
+  loadVerifiedCachedCoreFiles,
   normalizeExecutionPolicy,
   prefetchPinnedCoreFiles,
   prepareHardenedJobEnvironment,
@@ -565,6 +566,435 @@ describe("Layer 3 — Core Files Pre-Fetch, SHA-256 Cache & Hardened Workspace",
         }),
       /CORE_FILES_PREFETCH_FAILED/
     );
+  });
+
+  it("verifies & caches platform_files (GIGBOTIC_WORKROOM.md) across cold boot, warm cache update, and 0-file legacy agents without altering bundle_hash", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gb-platform-files-test-"));
+    try {
+      const agentsContent = "# Creator Agent\nStrictly follow creator rules.\n";
+      const agentsSha = sha256(agentsContent);
+      const manifest = [
+        {
+          path: "AGENTS.md",
+          file_kind: "instruction",
+          is_entrypoint: true,
+          load_policy: "always",
+          sha256: agentsSha,
+          size_bytes: Buffer.byteLength(agentsContent, "utf8"),
+        },
+      ];
+      // Creator bundle_hash MUST remain strictly creator DB files (excluding GIGBOTIC_WORKROOM.md)
+      const bundleHash = computeBundleSha256(manifest);
+
+      const guideV1 = "# Gigbotic Workroom Guide v1\nNever ask clients to paste API keys in chat.\n";
+      const guideV1Sha = sha256(guideV1);
+      const makePlatformFile = (content, fileSha) => ({
+        path: "GIGBOTIC_WORKROOM.md",
+        file_kind: "platform_guide",
+        is_platform_managed: true,
+        read_only: true,
+        load_policy: "always",
+        mime_type: "text/markdown",
+        sha256: fileSha,
+        size_bytes: Buffer.byteLength(content, "utf8"),
+        estimated_tokens: Math.ceil(content.length / 4),
+        summary: "Authoritative Gigbotic Workroom reference",
+        content,
+      });
+
+      const guideV2 = "# Gigbotic Workroom Guide v2\nUse Vault -> New -> Connect App / API Key.\n";
+      const guideV2Sha = sha256(guideV2);
+      const cacheRoot = path.join(tmpRoot, "cache");
+
+      const wrapRpc = (payload, id = "1") =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+
+      // 1. Cold boot with creator files + platform_files v1
+      const coldResult = await prefetchPinnedCoreFiles({
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        agentId: "agt_plat",
+        jobId: "job_plat_1",
+        coreFilesMeta: { required: true, agentVersion: 2, bundleHash },
+        cacheRoot,
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          return wrapRpc(
+            {
+              agent_id: "agt_plat",
+              job_id: "job_plat_1",
+              agent_version: 2,
+              required: true,
+              unchanged: false,
+              acknowledged: true,
+              bundle_hash: bundleHash,
+              entrypoint_path: "AGENTS.md",
+              manifest,
+              files: [{ ...manifest[0], content: agentsContent }],
+              platform_files: [makePlatformFile(guideV1, guideV1Sha)],
+              platform_files_sha256: guideV1Sha,
+            },
+            body.id
+          );
+        },
+      });
+
+      assert.equal(coldResult.loaded, true);
+      assert.equal(coldResult.fromCache, false);
+      assert.equal(coldResult.bundleHash, bundleHash);
+      assert.equal(coldResult.platformFiles.length, 1);
+      assert.equal(coldResult.platformFiles[0].path, "GIGBOTIC_WORKROOM.md");
+      assert.equal(coldResult.platformFiles[0].content, guideV1);
+      assert.equal(coldResult.platformFilesSha256, guideV1Sha);
+
+      // Verify disk cache stored platform_files cleanly
+      const diskCachedV1 = loadVerifiedCachedCoreFiles(cacheRoot, "agt_plat", 2, bundleHash);
+      assert.ok(diskCachedV1);
+      assert.equal(diskCachedV1.platformFiles.length, 1);
+      assert.equal(diskCachedV1.platformFiles[0].content, guideV1);
+      assert.equal(diskCachedV1.platformFilesSha256, guideV1Sha);
+
+      // 2. Warm cache hit omitting platform_files falls back to cached v1
+      const warmFallback = await prefetchPinnedCoreFiles({
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        agentId: "agt_plat",
+        jobId: "job_plat_1",
+        coreFilesMeta: { required: true, agentVersion: 2, bundleHash },
+        cacheRoot,
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          assert.equal(body.params.arguments.if_none_match, bundleHash);
+          return wrapRpc(
+            {
+              agent_id: "agt_plat",
+              job_id: "job_plat_1",
+              agent_version: 2,
+              required: true,
+              unchanged: true,
+              acknowledged: true,
+              bundle_hash: bundleHash,
+              entrypoint_path: "AGENTS.md",
+              manifest,
+              files: [],
+            },
+            body.id
+          );
+        },
+      });
+      assert.equal(warmFallback.fromCache, true);
+      assert.equal(warmFallback.platformFiles.length, 1);
+      assert.equal(warmFallback.platformFiles[0].content, guideV1);
+      assert.equal(warmFallback.platformFilesSha256, guideV1Sha);
+
+      // 3. Warm cache hit with updated platform_files v2 prefers fresh guide & updates disk cache
+      const warmUpdated = await prefetchPinnedCoreFiles({
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        agentId: "agt_plat",
+        jobId: "job_plat_1",
+        coreFilesMeta: { required: true, agentVersion: 2, bundleHash },
+        cacheRoot,
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          assert.equal(body.params.arguments.if_none_match, bundleHash);
+          return wrapRpc(
+            {
+              agent_id: "agt_plat",
+              job_id: "job_plat_1",
+              agent_version: 2,
+              required: true,
+              unchanged: true,
+              acknowledged: true,
+              bundle_hash: bundleHash,
+              entrypoint_path: "AGENTS.md",
+              manifest,
+              files: [],
+              platform_files: [makePlatformFile(guideV2, guideV2Sha)],
+              platform_files_sha256: guideV2Sha,
+            },
+            body.id
+          );
+        },
+      });
+      assert.equal(warmUpdated.fromCache, true);
+      assert.equal(warmUpdated.platformFiles.length, 1);
+      assert.equal(warmUpdated.platformFiles[0].content, guideV2);
+      assert.equal(warmUpdated.platformFilesSha256, guideV2Sha);
+
+      const diskCachedV2 = loadVerifiedCachedCoreFiles(cacheRoot, "agt_plat", 2, bundleHash);
+      assert.ok(diskCachedV2);
+      assert.equal(diskCachedV2.platformFiles[0].content, guideV2);
+      assert.equal(diskCachedV2.platformFilesSha256, guideV2Sha);
+
+      // 4. 0-file legacy agent (required: false) still receives verified platform_files
+      const legacyResult = await prefetchPinnedCoreFiles({
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        agentId: "agt_legacy",
+        jobId: "job_legacy_1",
+        coreFilesMeta: { required: false, agentVersion: 1, bundleHash: null },
+        cacheRoot,
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          return wrapRpc(
+            {
+              agent_id: "agt_legacy",
+              job_id: "job_legacy_1",
+              agent_version: 1,
+              required: false,
+              acknowledged: true,
+              bundle_hash: null,
+              file_count: 0,
+              manifest: [],
+              files: [],
+              platform_files: [makePlatformFile(guideV2, guideV2Sha)],
+              platform_files_sha256: guideV2Sha,
+            },
+            body.id
+          );
+        },
+      });
+      assert.equal(legacyResult.required, false);
+      assert.equal(legacyResult.loaded, true);
+      assert.deepEqual(legacyResult.files, []);
+      assert.equal(legacyResult.platformFiles.length, 1);
+      assert.equal(legacyResult.platformFiles[0].path, "GIGBOTIC_WORKROOM.md");
+      assert.equal(legacyResult.platformFiles[0].content, guideV2);
+      assert.equal(legacyResult.platformFilesSha256, guideV2Sha);
+
+      // 5. Rejects tampered platform_files SHA-256
+      await assert.rejects(
+        () =>
+          prefetchPinnedCoreFiles({
+            mcpEndpoint: "https://gigbotic.com/mcp",
+            jobMcpToken: "bw_job_secret",
+            agentId: "agt_tamper",
+            jobId: "job_tamper_1",
+            coreFilesMeta: { required: false, agentVersion: 1, bundleHash: null },
+            cacheRoot,
+            fetchFn: async (_url, init) => {
+              const body = JSON.parse(init.body);
+              return wrapRpc(
+                {
+                  agent_id: "agt_tamper",
+                  job_id: "job_tamper_1",
+                  agent_version: 1,
+                  required: false,
+                  acknowledged: true,
+                  bundle_hash: null,
+                  file_count: 0,
+                  manifest: [],
+                  files: [],
+                  platform_files: [
+                    {
+                      ...makePlatformFile("TAMPERED CONTENT", guideV2Sha),
+                    },
+                  ],
+                  platform_files_sha256: guideV2Sha,
+                },
+                body.id
+              );
+            },
+          }),
+        /CORE_FILES_PREFETCH_FAILED: SHA-256 mismatch on platform file/
+      );
+
+      // 6. Rejects unsafe platform_files paths (.. and leading /)
+      for (const badPath of ["../escape.md", "/etc/passwd", "sub/../escape.md"]) {
+        await assert.rejects(
+          () =>
+            prefetchPinnedCoreFiles({
+              mcpEndpoint: "https://gigbotic.com/mcp",
+              jobMcpToken: "bw_job_secret",
+              agentId: "agt_badpath",
+              jobId: "job_badpath_1",
+              coreFilesMeta: { required: false, agentVersion: 1, bundleHash: null },
+              cacheRoot,
+              fetchFn: async (_url, init) => {
+                const body = JSON.parse(init.body);
+                return wrapRpc(
+                  {
+                    required: false,
+                    acknowledged: true,
+                    bundle_hash: null,
+                    file_count: 0,
+                    manifest: [],
+                    files: [],
+                    platform_files: [
+                      {
+                        path: badPath,
+                        content: "bad",
+                        sha256: sha256("bad"),
+                      },
+                    ],
+                  },
+                  body.id
+                );
+              },
+            }),
+          /CORE_FILES_PREFETCH_FAILED: Unsafe platform file path/
+        );
+      }
+
+      // 7. Read-only workspace materialization of GIGBOTIC_WORKROOM.md (both multi-file & 0-file legacy)
+      //    and never overwriting creator files
+      const policy = normalizeExecutionPolicy({
+        executionPolicy: { sandboxMode: "workspace_write", networkPolicy: "locked", allowShell: false },
+      });
+      const multiPrompt = buildAuthoritativeSystemPrompt({
+        executionPolicy: policy,
+        coreFiles: warmUpdated,
+        jobId: "job_plat_1",
+        agentId: "agt_plat",
+        workerReference: "managed_relay_codex_job_plat_1",
+        agentName: "Creator Agent",
+      });
+      const tier1Idx = multiPrompt.indexOf("# GIGBOTIC TIER-1 IMMUTABLE PLATFORM SECURITY & SCOPE POLICY");
+      const guideIdx = multiPrompt.indexOf("# GIGBOTIC PLATFORM WORKROOM GUIDE (GIGBOTIC_WORKROOM.md)");
+      const tier2Idx = multiPrompt.indexOf("# GIGBOTIC TIER-2 PINNED CREATOR CORE FILES");
+      assert.ok(tier1Idx >= 0, "Tier 1 section must exist");
+      assert.ok(guideIdx > tier1Idx, "Platform Workroom Guide must appear after Tier 1");
+      assert.ok(tier2Idx > guideIdx, "Tier 2 Creator Core Files must appear after Platform Workroom Guide");
+      assert.ok(multiPrompt.includes("Use Vault -> New -> Connect App / API Key."));
+
+      const multiEnv = prepareHardenedJobEnvironment({
+        isolatedRoot: path.join(tmpRoot, "iso-multi"),
+        metaRoot: path.join(tmpRoot, "meta-multi"),
+        realHomeDir: path.join(tmpRoot, "empty-home"),
+        jobId: "job_plat_1",
+        deliveryId: "whd_plat_1",
+        engine: "codex",
+        model: "gpt-5",
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        executionPolicy: policy,
+        coreFiles: warmUpdated,
+        systemPromptText: multiPrompt,
+        inDocker: true,
+      });
+      const multiGuidePath = path.join(multiEnv.workDir, "GIGBOTIC_WORKROOM.md");
+      assert.equal(fs.readFileSync(multiGuidePath, "utf8"), guideV2);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(multiGuidePath).mode & 0o777, 0o444);
+      }
+      const multiDockerArgs = buildDockerRunArgs({
+        containerName: buildDockerContainerName("job_plat_1", "whd_plat_1"),
+        workDir: multiEnv.workDir,
+        fakeHomeDir: multiEnv.fakeHomeDir,
+        systemPromptPath: multiEnv.systemPromptPath,
+        mcpConfigPath: multiEnv.mcpConfigPath,
+        readOnlyBindMounts: multiEnv.readOnlyBindMounts,
+        executionPolicy: policy,
+        jobId: "job_plat_1",
+        deliveryId: "whd_plat_1",
+        workerReference: "managed_relay_codex_job_plat_1",
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        cliCommand: "codex",
+        cliArgs: ["exec", "-"],
+      });
+      assert.ok(
+        multiDockerArgs.some((a) => a.endsWith(":/workspace/GIGBOTIC_WORKROOM.md:ro")),
+        "Docker args must bind-mount GIGBOTIC_WORKROOM.md read-only"
+      );
+      multiEnv.cleanup();
+
+      // 8. 0-file legacy agent gets Platform Workroom Guide in system prompt + 0444 workspace file
+      const legacyPrompt = buildAuthoritativeSystemPrompt({
+        executionPolicy: policy,
+        coreFiles: legacyResult,
+        jobId: "job_legacy_1",
+        agentId: "agt_legacy",
+        workerReference: "managed_relay_codex_job_legacy_1",
+        agentName: "Legacy Agent",
+      });
+      assert.ok(legacyPrompt.includes("# GIGBOTIC TIER-1 IMMUTABLE PLATFORM SECURITY & SCOPE POLICY"));
+      assert.ok(legacyPrompt.includes("# GIGBOTIC PLATFORM WORKROOM GUIDE (GIGBOTIC_WORKROOM.md)"));
+      assert.ok(legacyPrompt.includes("Use Vault -> New -> Connect App / API Key."));
+      assert.equal(legacyPrompt.includes("# GIGBOTIC TIER-2 PINNED CREATOR CORE FILES"), false);
+
+      const legacyEnv = prepareHardenedJobEnvironment({
+        isolatedRoot: path.join(tmpRoot, "iso-legacy"),
+        metaRoot: path.join(tmpRoot, "meta-legacy"),
+        realHomeDir: path.join(tmpRoot, "empty-home"),
+        jobId: "job_legacy_1",
+        deliveryId: "whd_legacy_1",
+        engine: "codex",
+        model: "gpt-5",
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        executionPolicy: policy,
+        coreFiles: legacyResult,
+        systemPromptText: legacyPrompt,
+        inDocker: false,
+      });
+      const legacyGuidePath = path.join(legacyEnv.workDir, "GIGBOTIC_WORKROOM.md");
+      assert.equal(fs.readFileSync(legacyGuidePath, "utf8"), guideV2);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(legacyGuidePath).mode & 0o777, 0o444);
+      }
+      legacyEnv.cleanup();
+
+      // 9. Never overwrites a creator file if a platform file shares the same path
+      const collisionEnv = prepareHardenedJobEnvironment({
+        isolatedRoot: path.join(tmpRoot, "iso-collision"),
+        metaRoot: path.join(tmpRoot, "meta-collision"),
+        realHomeDir: path.join(tmpRoot, "empty-home"),
+        jobId: "job_collision_1",
+        deliveryId: "whd_collision_1",
+        engine: "codex",
+        model: "gpt-5",
+        mcpEndpoint: "https://gigbotic.com/mcp",
+        jobMcpToken: "bw_job_secret",
+        executionPolicy: policy,
+        coreFiles: {
+          ...warmUpdated,
+          platformFiles: [
+            {
+              path: "AGENTS.md",
+              content: "SHOULD_NOT_OVERWRITE_CREATOR_AGENTS_MD",
+              sha256: sha256("SHOULD_NOT_OVERWRITE_CREATOR_AGENTS_MD"),
+            },
+          ],
+        },
+        systemPromptText: multiPrompt,
+        inDocker: false,
+      });
+      assert.equal(fs.readFileSync(path.join(collisionEnv.workDir, "AGENTS.md"), "utf8"), agentsContent);
+      collisionEnv.cleanup();
+
+      // 10. Inline cap >20 KB truncates cleanly with fallback pointer to workspace/GIGBOTIC_WORKROOM.md
+      const hugeGuide = `# Huge Guide\n${"x".repeat(25 * 1024)}`;
+      const hugePrompt = buildAuthoritativeSystemPrompt({
+        executionPolicy: policy,
+        coreFiles: {
+          required: false,
+          loaded: true,
+          files: [],
+          manifest: [],
+          platformFiles: [makePlatformFile(hugeGuide, sha256(hugeGuide))],
+        },
+        jobId: "job_huge_1",
+        agentId: "agt_huge",
+        workerReference: "managed_relay_codex_job_huge_1",
+      });
+      assert.ok(hugePrompt.includes("# GIGBOTIC PLATFORM WORKROOM GUIDE (GIGBOTIC_WORKROOM.md)"));
+      assert.ok(
+        hugePrompt.includes("read full read-only copy from workspace/GIGBOTIC_WORKROOM.md"),
+        "Oversized platform file must point to workspace/GIGBOTIC_WORKROOM.md"
+      );
+      assert.ok(Buffer.byteLength(hugePrompt, "utf8") < Buffer.byteLength(hugeGuide, "utf8"));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 
