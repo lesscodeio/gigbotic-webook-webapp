@@ -58,6 +58,10 @@ const CONCURRENCY_OPTIONS = [
   { value: "2", label: "2 jobs" },
   { value: "3", label: "3 jobs" },
   { value: "4", label: "4 jobs" },
+  { value: "5", label: "5 jobs" },
+  { value: "6", label: "6 jobs" },
+  { value: "7", label: "7 jobs" },
+  { value: "8", label: "8 jobs" },
 ];
 
 const state = {
@@ -74,6 +78,12 @@ const state = {
   clis: {},
   settings: { maxConcurrency: 2 },
   sandbox: null,
+  draining: false,
+  drainingSince: null,
+  capacity: null,
+  activeJobs: [],
+  activeJobsTickTimer: null,
+  stoppingDeliveryIds: new Set(),
   activeCount: 0,
   queuedCount: 0,
   selectedRunId: null,
@@ -233,6 +243,7 @@ function hideBootShimmer() {
 function showLogin() {
   hideBootShimmer();
   state.authenticated = false;
+  stopActiveJobsTicker();
   closeWebSocket();
   $("appView").classList.add("hidden");
   $("loginView").classList.remove("hidden");
@@ -264,6 +275,20 @@ function renderNoticeRegion() {
       actionsHtml: `<button type="button" class="btn btn-secondary btn-sm" data-notice-action="refresh">${icons.refresh()}<span>Refresh Now</span></button>`,
     });
     region.appendChild(proxyNotice);
+  }
+
+  if (state.draining) {
+    const drainNotice = createNoticeBar({
+      id: "drainingNotice",
+      tone: "warning",
+      title: "Runner Draining — Maintenance Mode",
+      status: "warning",
+      statusLabel: "Draining",
+      description:
+        "New webhook jobs are paused in Gigbotic cloud while any active runs finish cleanly.",
+      compact: true,
+    });
+    region.appendChild(drainNotice);
   }
 
   const failingAgents = state.webhooks.filter((w) => {
@@ -308,6 +333,325 @@ function updateWsBadge(status, label) {
   el.innerHTML = renderStatusPill(status, label);
 }
 
+// --- Capacity & Live Active Jobs Helpers ---
+function getEffectiveCapacity() {
+  const cap = state.capacity && typeof state.capacity === "object" ? state.capacity : null;
+  const maxConcurrency = Math.max(
+    1,
+    Number(cap?.maxConcurrency ?? state.settings?.maxConcurrency ?? 2) || 2
+  );
+  const activeCount = Math.max(
+    0,
+    Number(
+      cap?.activeCount ??
+      (Array.isArray(state.activeJobs) && state.activeJobs.length > 0
+        ? state.activeJobs.length
+        : state.activeCount) ??
+      0
+    ) || 0
+  );
+  const queuedCount = Math.max(0, Number(cap?.queuedCount ?? state.queuedCount ?? 0) || 0);
+  const draining = Boolean(cap?.draining ?? state.draining);
+  const used = activeCount + queuedCount;
+  const freeSlots =
+    typeof cap?.freeSlots === "number" && Number.isFinite(cap.freeSlots)
+      ? Math.max(0, cap.freeSlots)
+      : draining
+        ? 0
+        : Math.max(0, maxConcurrency - used);
+  return { maxConcurrency, activeCount, queuedCount, used, freeSlots, draining };
+}
+
+function formatElapsedDuration(startedAt) {
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return "0s";
+  const totalSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+  if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  return `${secs}s`;
+}
+
+function stopActiveJobsTicker() {
+  if (state.activeJobsTickTimer) {
+    clearTimeout(state.activeJobsTickTimer);
+    state.activeJobsTickTimer = null;
+  }
+}
+
+function updateActiveJobsElapsedDom() {
+  const panel = $("activeJobsPanel");
+  if (!panel) return;
+  const nodes = panel.querySelectorAll("[data-started-at]");
+  for (const el of nodes) {
+    const next = formatElapsedDuration(el.dataset.startedAt);
+    if (el.textContent !== next) el.textContent = next;
+  }
+}
+
+function syncActiveJobsTicker() {
+  if (!state.authenticated || !Array.isArray(state.activeJobs) || state.activeJobs.length === 0) {
+    stopActiveJobsTicker();
+    return;
+  }
+  if (state.activeJobsTickTimer) return;
+  const tick = () => {
+    state.activeJobsTickTimer = null;
+    if (!state.authenticated || !Array.isArray(state.activeJobs) || state.activeJobs.length === 0) {
+      return;
+    }
+    updateActiveJobsElapsedDom();
+    state.activeJobsTickTimer = setTimeout(tick, 1000);
+  };
+  state.activeJobsTickTimer = setTimeout(tick, 1000);
+}
+
+function safeHttpsUrl(raw) {
+  try {
+    const parsed = new URL(String(raw || ""));
+    if (parsed.protocol === "https:") return parsed.toString();
+  } catch {}
+  return "";
+}
+
+function renderSlotsCapacity() {
+  const el = $("slotsCapacityPill");
+  if (!el) return;
+  const { maxConcurrency, activeCount, used, freeSlots, draining } = getEffectiveCapacity();
+  const displayUsed = draining ? activeCount : used;
+  const tone = draining || freeSlots === 0
+    ? "warning"
+    : activeCount > 0
+      ? "running"
+      : "ready";
+  const label = draining
+    ? `${displayUsed} / ${maxConcurrency} slots used · Draining`
+    : `${displayUsed} / ${maxConcurrency} slots used · ${freeSlots} free`;
+  const html = renderStatusPill(tone, label, { variant: "pill" });
+  if (el.dataset.lastHtml !== html) {
+    el.innerHTML = html;
+    el.dataset.lastHtml = html;
+  }
+}
+
+function createActiveJobRow(job) {
+  const row = document.createElement("div");
+  row.className = "active-job-row";
+  row.dataset.deliveryId = job.deliveryId;
+  row.innerHTML = `
+    <div class="active-job-main">
+      <div class="active-job-title-row">
+        <span class="status-dot status-dot-accent active-job-dot" aria-hidden="true"></span>
+        <span class="active-job-title" data-role="title"></span>
+        <a class="active-job-link hidden" data-role="workroom" target="_blank" rel="noopener noreferrer">Open Workroom ↗</a>
+      </div>
+      <div class="active-job-meta">
+        <span class="active-job-agent" data-role="agent"></span>
+        <span data-role="engine"></span>
+        <span data-role="event"></span>
+        <span class="active-job-id hidden" data-role="jobId"></span>
+      </div>
+    </div>
+    <div class="active-job-actions">
+      <span class="active-job-elapsed tabular-nums" data-role="elapsed" data-started-at=""></span>
+      <button type="button" class="btn btn-secondary btn-sm" data-active-action="view-logs">View Logs</button>
+      <button type="button" class="btn btn-danger btn-sm" data-active-action="stop-run">Stop Run</button>
+    </div>
+  `;
+  patchActiveJobRow(row, job);
+  return row;
+}
+
+function patchActiveJobRow(row, job) {
+  const titleText = job.jobTitle || job.jobId || job.deliveryId;
+  const titleEl = row.querySelector('[data-role="title"]');
+  if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
+
+  const workroomEl = row.querySelector('[data-role="workroom"]');
+  const safeUrl = safeHttpsUrl(job.workroomUrl);
+  if (safeUrl) {
+    if (workroomEl.getAttribute("href") !== safeUrl) workroomEl.setAttribute("href", safeUrl);
+    workroomEl.classList.remove("hidden");
+  } else {
+    workroomEl.classList.add("hidden");
+  }
+
+  const agentParts = [];
+  if (job.agentName) agentParts.push(job.agentName);
+  if (job.webhookName && job.webhookName !== job.agentName) agentParts.push(job.webhookName);
+  if (!agentParts.length && job.agentId) agentParts.push(job.agentId);
+  const agentText = agentParts.join(" · ") || "Managed Relay Agent";
+  const agentEl = row.querySelector('[data-role="agent"]');
+  if (agentEl.textContent !== agentText) agentEl.textContent = agentText;
+
+  const engineLabel = job.model ? `${job.engine || "codex"} · ${job.model}` : (job.engine || "codex");
+  const engineSlot = row.querySelector('[data-role="engine"]');
+  const engineHtml = renderBadge(engineLabel, "chip");
+  if (engineSlot.dataset.lastHtml !== engineHtml) {
+    engineSlot.innerHTML = engineHtml;
+    engineSlot.dataset.lastHtml = engineHtml;
+  }
+
+  const eventSlot = row.querySelector('[data-role="event"]');
+  const eventHtml = renderBadge(job.event || "job.wakeup", "neutral");
+  if (eventSlot.dataset.lastHtml !== eventHtml) {
+    eventSlot.innerHTML = eventHtml;
+    eventSlot.dataset.lastHtml = eventHtml;
+  }
+
+  const jobIdEl = row.querySelector('[data-role="jobId"]');
+  if (job.jobTitle && job.jobId) {
+    if (jobIdEl.textContent !== job.jobId) jobIdEl.textContent = job.jobId;
+    jobIdEl.classList.remove("hidden");
+  } else {
+    jobIdEl.classList.add("hidden");
+  }
+
+  const elapsedEl = row.querySelector('[data-role="elapsed"]');
+  if (elapsedEl.dataset.startedAt !== (job.startedAt || "")) {
+    elapsedEl.dataset.startedAt = job.startedAt || "";
+  }
+  const elapsedText = formatElapsedDuration(job.startedAt);
+  if (elapsedEl.textContent !== elapsedText) elapsedEl.textContent = elapsedText;
+
+  const viewBtn = row.querySelector('[data-active-action="view-logs"]');
+  if (viewBtn.dataset.deliveryId !== job.deliveryId) viewBtn.dataset.deliveryId = job.deliveryId;
+
+  const stopBtn = row.querySelector('[data-active-action="stop-run"]');
+  if (stopBtn.dataset.deliveryId !== job.deliveryId) stopBtn.dataset.deliveryId = job.deliveryId;
+  const isStopping = state.stoppingDeliveryIds.has(job.deliveryId);
+  if (isStopping && !stopBtn.disabled) {
+    setButtonPending(stopBtn, true, "Stopping…");
+  } else if (!isStopping && stopBtn.disabled) {
+    setButtonPending(stopBtn, false);
+  }
+}
+
+function renderActiveJobsPanel() {
+  const panel = $("activeJobsPanel");
+  if (!panel) return;
+
+  const { maxConcurrency, activeCount, freeSlots, draining } = getEffectiveCapacity();
+  const jobs = Array.isArray(state.activeJobs) ? state.activeJobs : [];
+  const activeIds = new Set(jobs.map((j) => j.deliveryId));
+  for (const id of [...state.stoppingDeliveryIds]) {
+    if (!activeIds.has(id)) state.stoppingDeliveryIds.delete(id);
+  }
+
+  panel.classList.toggle("active-jobs-panel-has-jobs", jobs.length > 0);
+  panel.classList.toggle("active-jobs-panel-full", draining || freeSlots === 0);
+
+  let head = panel.querySelector('[data-role="head"]');
+  let list = panel.querySelector('[data-role="list"]');
+  if (!head || !list) {
+    panel.innerHTML = `
+      <div class="active-jobs-head" data-role="head">
+        <div class="active-jobs-head-left">
+          <h2 class="active-jobs-title">Jobs in Progress</h2>
+          <p class="active-jobs-empty-text hidden" data-role="emptyText"></p>
+        </div>
+        <div class="active-jobs-head-right" data-role="slotPill"></div>
+      </div>
+      <div class="active-jobs-list hidden" data-role="list"></div>
+    `;
+    head = panel.querySelector('[data-role="head"]');
+    list = panel.querySelector('[data-role="list"]');
+  }
+
+  const slotTone = draining || freeSlots === 0
+    ? "warning"
+    : activeCount > 0
+      ? "running"
+      : "ready";
+  const slotLabel = draining
+    ? `${activeCount} / ${maxConcurrency} slots used · 0 free (draining)`
+    : `${activeCount} / ${maxConcurrency} slots used · ${freeSlots} free`;
+  const slotPillEl = head.querySelector('[data-role="slotPill"]');
+  const slotHtml = renderStatusPill(slotTone, slotLabel, { variant: "pill" });
+  if (slotPillEl.dataset.lastHtml !== slotHtml) {
+    slotPillEl.innerHTML = slotHtml;
+    slotPillEl.dataset.lastHtml = slotHtml;
+  }
+
+  const emptyTextEl = head.querySelector('[data-role="emptyText"]');
+  if (jobs.length === 0) {
+    const idleText = draining
+      ? `No jobs running · Runner draining (0 of ${maxConcurrency} slots free)`
+      : `No jobs running · All ${freeSlots} of ${maxConcurrency} slots free`;
+    if (emptyTextEl.textContent !== idleText) emptyTextEl.textContent = idleText;
+    emptyTextEl.classList.remove("hidden");
+    list.classList.add("hidden");
+    if (list.children.length > 0) list.innerHTML = "";
+    syncActiveJobsTicker();
+    return;
+  }
+
+  emptyTextEl.classList.add("hidden");
+  list.classList.remove("hidden");
+
+  const existing = new Map();
+  for (const child of [...list.children]) {
+    const id = child.dataset.deliveryId;
+    if (id) existing.set(id, child);
+  }
+  for (const [id, node] of existing.entries()) {
+    if (!activeIds.has(id)) node.remove();
+  }
+
+  jobs.forEach((job, idx) => {
+    let row = existing.get(job.deliveryId);
+    if (!row) {
+      row = createActiveJobRow(job);
+    } else {
+      patchActiveJobRow(row, job);
+    }
+    const currentAtIdx = list.children[idx];
+    if (currentAtIdx !== row) {
+      list.insertBefore(row, currentAtIdx || null);
+    }
+  });
+
+  syncActiveJobsTicker();
+}
+
+$("activeJobsPanel").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-active-action]");
+  if (!btn) return;
+  const action = btn.dataset.activeAction;
+  const deliveryId = btn.dataset.deliveryId;
+  if (!deliveryId) return;
+
+  if (action === "view-logs") {
+    tabsCtrl.activate("runs");
+    void selectRun(deliveryId);
+    return;
+  }
+
+  if (action === "stop-run") {
+    if (state.stoppingDeliveryIds.has(deliveryId)) return;
+    state.stoppingDeliveryIds.add(deliveryId);
+    setButtonPending(btn, true, "Stopping…");
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(deliveryId)}/stop`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        state.stoppingDeliveryIds.delete(deliveryId);
+        setButtonPending(btn, false);
+        toast.error(data.error || "Failed to stop run.");
+        return;
+      }
+      if (data.state) applyState(data.state);
+      toast.warning("Stop signal sent to running CLI process.");
+    } catch {
+      state.stoppingDeliveryIds.delete(deliveryId);
+      setButtonPending(btn, false);
+      toast.error("Failed to stop run.");
+    }
+  }
+});
+
 // --- State Application & Keyed In-Place Rendering ---
 function applyState(d) {
   if (!d) return;
@@ -317,8 +661,15 @@ function applyState(d) {
   }
   if (d.clis) state.clis = d.clis;
   if (d.sandbox) state.sandbox = d.sandbox;
+  if (typeof d.draining === "boolean") state.draining = d.draining;
+  if (d.drainingSince !== undefined) state.drainingSince = d.drainingSince;
   if (typeof d.activeCount === "number") state.activeCount = d.activeCount;
   if (typeof d.queuedCount === "number") state.queuedCount = d.queuedCount;
+  if (d.capacity && typeof d.capacity === "object") {
+    state.capacity = d.capacity;
+    if (typeof d.capacity.draining === "boolean") state.draining = d.capacity.draining;
+  }
+  if (Array.isArray(d.activeJobs)) state.activeJobs = d.activeJobs;
   if (d.clockSkewMs !== undefined) state.clockSkewMs = d.clockSkewMs;
   if (d.relayLatencyMs !== undefined) state.relayLatencyMs = d.relayLatencyMs;
   if (d.settings) {
@@ -335,6 +686,8 @@ function applyState(d) {
 
   renderMetrics();
   renderNoticeRegion();
+  renderSlotsCapacity();
+  renderActiveJobsPanel();
   renderClis();
   renderWebhooks();
   renderDeliveries();
@@ -346,8 +699,14 @@ function applyState(d) {
 function renderMetrics() {
   const totalAgents = state.webhooks.length;
   const connectedAgents = state.webhooks.filter((w) => w.runtime?.status === "connected").length;
-  const runningRuns = state.runs.filter((r) => r.status === "running").length;
-  const queued = state.queuedCount || 0;
+  const { maxConcurrency, activeCount, queuedCount, used, freeSlots, draining } = getEffectiveCapacity();
+  const slotsUsed = draining ? activeCount : used;
+  const slotsDetail = draining
+    ? "Draining · 0 free"
+    : freeSlots === 0
+      ? "At capacity · 0 free (queued in cloud)"
+      : `${freeSlots} free${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`;
+  const slotsDetailTone = draining || freeSlots === 0 ? "warning" : null;
   const cliKeys = ["codex", "claude", "agy"];
   const readyClis = cliKeys.filter((k) => state.clis[k]?.exists);
   const sandboxMode = state.sandbox?.mode || "auto";
@@ -366,9 +725,10 @@ function renderMetrics() {
     },
     {
       key: "runs",
-      label: "Active / Queued Runs",
-      value: `${runningRuns} / ${queued}`,
-      detail: `${state.runs.length} recent job ${state.runs.length === 1 ? "run" : "runs"} • max ${state.settings.maxConcurrency || 2} parallel`,
+      label: "Runner Slots",
+      value: `${slotsUsed} / ${maxConcurrency}`,
+      detail: slotsDetail,
+      detailTone: slotsDetailTone,
     },
     {
       key: "clis",
@@ -1742,9 +2102,39 @@ function connectWebSocket() {
       } else if (msg.type === "runs") {
         if (typeof msg.payload?.activeCount === "number") state.activeCount = msg.payload.activeCount;
         if (typeof msg.payload?.queuedCount === "number") state.queuedCount = msg.payload.queuedCount;
+        if (msg.payload?.capacity && typeof msg.payload.capacity === "object") {
+          state.capacity = msg.payload.capacity;
+          if (typeof msg.payload.capacity.draining === "boolean") {
+            state.draining = msg.payload.capacity.draining;
+          }
+        }
+        if (Array.isArray(msg.payload?.activeJobs)) {
+          state.activeJobs = msg.payload.activeJobs;
+        }
         state.runs = msg.payload?.runs || [];
         renderMetrics();
+        renderSlotsCapacity();
+        renderActiveJobsPanel();
         renderRuns();
+      } else if (msg.type === "drain") {
+        state.draining = Boolean(msg.payload?.draining);
+        state.drainingSince = msg.payload?.drainingSince || null;
+        if (msg.payload?.capacity && typeof msg.payload.capacity === "object") {
+          state.capacity = msg.payload.capacity;
+        } else if (state.capacity) {
+          const maxC = Number(state.capacity.maxConcurrency || state.settings.maxConcurrency || 2);
+          const activeC = Number(state.capacity.activeCount || state.activeCount || 0);
+          const queuedC = Number(state.capacity.queuedCount || state.queuedCount || 0);
+          state.capacity = {
+            ...state.capacity,
+            draining: state.draining,
+            freeSlots: state.draining ? 0 : Math.max(0, maxC - activeC - queuedC),
+          };
+        }
+        renderMetrics();
+        renderNoticeRegion();
+        renderSlotsCapacity();
+        renderActiveJobsPanel();
       } else if (msg.type === "cli-sessions") {
         state.cliSessions = msg.payload || [];
         renderCliSessions();
@@ -1764,11 +2154,22 @@ function connectWebSocket() {
           checkOAuthHelperHighlight(msg.payload.detectedUrls.join("\n"));
         }
       } else if (msg.type === "settings") {
-        state.settings = msg.payload;
+        const payload = msg.payload || {};
+        const nextSettings = payload.settings && typeof payload.settings === "object" ? payload.settings : payload;
+        state.settings = {
+          ...state.settings,
+          ...(typeof nextSettings.maxConcurrency === "number" ? { maxConcurrency: nextSettings.maxConcurrency } : {}),
+          ...(typeof nextSettings.mcpEndpoint === "string" ? { mcpEndpoint: nextSettings.mcpEndpoint } : {}),
+        };
+        if (payload.capacity && typeof payload.capacity === "object") {
+          state.capacity = payload.capacity;
+        }
         if (!concurrencySelect.isOpen()) {
           concurrencySelect.setValue(String(state.settings.maxConcurrency || 2));
         }
         renderMetrics();
+        renderSlotsCapacity();
+        renderActiveJobsPanel();
       } else if (msg.type === "run-output" && msg.payload?.deliveryId === state.selectedRunId) {
         appendRunLogChunk(msg.payload.text || "", {
           offset: msg.payload.offset,

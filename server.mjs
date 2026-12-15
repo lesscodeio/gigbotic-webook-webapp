@@ -770,6 +770,41 @@ function stopRunByDeliveryId(deliveryId, reason = "Stopped by user") {
   return false;
 }
 
+function buildWorkroomUrl(mcpEndpoint, jobId) {
+  const encodedJobId = encodeURIComponent(String(jobId || ""));
+  let origin = "https://gigbotic.com";
+  try {
+    const parsed = new URL(String(mcpEndpoint || ""));
+    if (parsed.protocol === "https:" && parsed.origin && parsed.origin !== "null") {
+      origin = parsed.origin;
+    }
+  } catch {}
+  return `${origin}/jobs/${encodedJobId}`;
+}
+
+function getActiveJobsSnapshot() {
+  const list = [];
+  for (const rec of activeByJobKey.values()) {
+    list.push({
+      deliveryId: rec.deliveryId,
+      jobId: rec.jobId,
+      jobTitle: rec.jobTitle || null,
+      agentId: rec.agentId || "",
+      agentName: rec.agentName || null,
+      webhookId: rec.webhookId || rec.entryId || "",
+      webhookName: rec.webhookName || "",
+      event: rec.event || "job.wakeup",
+      engine: rec.engine || "codex",
+      model: rec.model || "",
+      startedAt: rec.startedAt,
+      workroomUrl: rec.workroomUrl || buildWorkroomUrl("", rec.jobId),
+      status: "running",
+    });
+  }
+  list.sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+  return list;
+}
+
 function getCapacitySnapshot() {
   const maxConcurrency = Math.max(1, Math.min(8, Number(settings.maxConcurrency || 2)));
   const currentActive = Math.max(0, Number(activeCount || 0));
@@ -781,6 +816,7 @@ function getCapacitySnapshot() {
   return {
     maxConcurrency,
     activeCount: currentActive,
+    queuedCount: queued,
     freeSlots,
     activeJobIds,
     draining: Boolean(draining),
@@ -847,6 +883,8 @@ function broadcastRuns() {
   broadcast("runs", {
     activeCount,
     queuedCount: pendingQueue.length,
+    capacity: getCapacitySnapshot(),
+    activeJobs: getActiveJobsSnapshot(),
     runs: getRunsSnapshot(),
     cliSessions: listCliSessionsSummary(),
   });
@@ -939,11 +977,29 @@ async function executeJobItem({ jobKey, jobId, wh, notification, idemKey = "" })
   const startedAt = new Date(startedAtMs).toISOString();
   const activeSecrets = { jobMcpToken, proxyToken: "", proxyUrl: "" };
 
+  const agentName = typeof notification?.agent?.name === "string" && notification.agent.name.trim()
+    ? notification.agent.name.trim()
+    : null;
+  const jobTitle = typeof notification?.job?.title === "string" && notification.job.title.trim()
+    ? notification.job.title.trim()
+    : null;
+  const workroomUrl = buildWorkroomUrl(mcpEndpoint, jobId);
+
   const activeRec = {
     child: null,
     deliveryId,
     jobId,
+    jobTitle,
     entryId: wh.id,
+    webhookId: wh.id,
+    webhookName: wh.name,
+    agentId,
+    agentName,
+    event,
+    engine,
+    model,
+    startedAt,
+    workroomUrl,
     containerName: null,
     proxyHandle: null,
     stoppedByUser: false,
@@ -955,6 +1011,7 @@ async function executeJobItem({ jobKey, jobId, wh, notification, idemKey = "" })
   upsertRunStmt.run(deliveryId, wh.id, wh.name, jobId, agentId, event, engine, "running", null, startedAt, null, logFile);
   updateDeliveryRunnerState(wh.id, deliveryId, "running");
   runOutputs.set(deliveryId, "");
+  broadcastRuns();
   broadcastRelayCapacity();
 
   let proxyHandle = null;
@@ -1644,7 +1701,7 @@ async function setDraining(nextDraining, reason = "operator") {
         await stopWebhookRelay(wh.id);
       }
       broadcastWebhooks();
-      broadcast("drain", { draining, drainingSince });
+      broadcast("drain", { draining, drainingSince, capacity: getCapacitySnapshot() });
       broadcastRuns();
     }
     return getHealthPayload();
@@ -1662,7 +1719,7 @@ async function setDraining(nextDraining, reason = "operator") {
     drainQueue();
     broadcastRelayCapacity();
     broadcastWebhooks();
-    broadcast("drain", { draining, drainingSince });
+    broadcast("drain", { draining, drainingSince, capacity: getCapacitySnapshot() });
     broadcastRuns();
   }
   return getHealthPayload();
@@ -2435,6 +2492,8 @@ function getFullState() {
     doctor: lastDoctorReport,
     activeCount,
     queuedCount: pendingQueue.length,
+    capacity: getCapacitySnapshot(),
+    activeJobs: getActiveJobsSnapshot(),
     runs: getRunsSnapshot(),
     cliSessions: listCliSessionsSummary(),
     sandbox: {
@@ -2615,7 +2674,8 @@ const server = http.createServer(async (req, res) => {
       saveSettings(body);
       drainQueue();
       broadcastRelayCapacity();
-      broadcast("settings", settings);
+      broadcast("settings", { ...settings, capacity: getCapacitySnapshot() });
+      broadcastRuns();
       sendJson(res, 200, { ok: true, settings, state: getFullState() });
       return;
     }

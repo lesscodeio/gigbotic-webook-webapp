@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
   <title>Gigbotic Managed Relay — Multi-Agent Console</title>
-  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=20261211a" />
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg?v=20261215a" />
   <script>
     (function () {
       try {
@@ -19,9 +19,9 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/assets/tokens.css?v=20261211a" />
-  <link rel="stylesheet" href="/assets/components.css?v=20261211a" />
-  <link rel="stylesheet" href="/assets/app.css?v=20261211a" />
+  <link rel="stylesheet" href="/assets/tokens.css?v=20261215a" />
+  <link rel="stylesheet" href="/assets/components.css?v=20261215a" />
+  <link rel="stylesheet" href="/assets/app.css?v=20261215a" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <script src="/vendor/xterm.js" defer></script>
   <script src="/vendor/addon-fit.js" defer></script>
@@ -125,12 +125,15 @@
         <span class="cli-strip-label">Installed CLIs</span>
       </div>
       <div class="concurrency-control">
+        <span id="slotsCapacityPill" class="slots-capacity-pill"></span>
         <span id="concurrencyLabel" class="field-label">Max parallel jobs</span>
         <div id="concurrencySelectMount" class="concurrency-select-mount"></div>
       </div>
     </div>
 
     <main id="main-content" class="main-content" tabindex="-1">
+      <section id="activeJobsPanel" class="active-jobs-panel" aria-label="Jobs Currently in Progress"></section>
+
       <div class="tabs-toolbar">
         <div class="segmented-tabs-wrap scrollbar-none">
           <div id="mainTablist" class="segmented-tabs" role="tablist" aria-label="Console sections">
@@ -377,6 +380,6 @@ GIGBOTIC_AGENT_ID=agt_..."></textarea>
     </div>
   </div>
 
-  <script type="module" src="/assets/app.js?v=20261211a"></script>
+  <script type="module" src="/assets/app.js?v=20261215a"></script>
 </body>
 </html>

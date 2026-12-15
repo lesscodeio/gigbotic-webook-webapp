@@ -510,6 +510,24 @@
   white-space: nowrap;
 }
 
+.metric-detail-warning {
+  color: var(--warning);
+  font-weight: 500;
+}
+
+.metric-detail-danger {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.metric-detail-success {
+  color: var(--success);
+}
+
+.metric-detail-accent {
+  color: var(--accent-deep);
+}
+
 /* --- NoticeBar & Alert --- */
 .notice-region {
   display: flex;

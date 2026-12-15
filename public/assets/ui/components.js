@@ -157,6 +157,8 @@ export function renderMetricStrip(container, metrics) {
     const detStr = String(m.detail ?? "");
     if (detail.textContent !== detStr) detail.textContent = detStr;
     detail.title = detStr;
+    const nextDetailClass = m.detailTone ? `metric-detail metric-detail-${m.detailTone}` : "metric-detail";
+    if (detail.className !== nextDetailClass) detail.className = nextDetailClass;
   }
 }
 
